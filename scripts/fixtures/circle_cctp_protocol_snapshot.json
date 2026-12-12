@@ -530,6 +530,10 @@
         "blockchain": "Ethereum"
       },
       {
+        "address": "0x7956db5b0e49d12cf9f1216bbb8f60e2d719a63f",
+        "blockchain": "Ink"
+      },
+      {
         "address": "0x3ee196e78d4d4248b849b8e1c7f44c5457fafd2c",
         "blockchain": "Plasma"
       },
@@ -566,6 +570,10 @@
       {
         "address": "0x08210f9170f89ab7658f0b5e3ff39b0e03c594d4",
         "blockchain": "Ethereum Sepolia"
+      },
+      {
+        "address": "0x14e4ae1e59676865c8c76362e2d13156880315d6",
+        "blockchain": "Ink Testnet"
       },
       {
         "address": "0x98afa0f93dd993b736399f9074edcebd1985a330",
@@ -900,22 +908,22 @@
   "authority_sources": {
     "circle_cctp_contracts": {
       "kind": "published_authority",
-      "retrieved_on": "2026-11-14",
+      "retrieved_on": "2026-12-12",
       "url": "https://developers.circle.com/cctp/references/contract-addresses.md"
     },
     "circle_eurc_addresses": {
       "kind": "published_authority",
-      "retrieved_on": "2026-11-14",
+      "retrieved_on": "2026-12-12",
       "url": "https://developers.circle.com/stablecoins/eurc-contract-addresses.md"
     },
     "circle_supported_chains": {
       "kind": "published_authority",
-      "retrieved_on": "2026-11-14",
+      "retrieved_on": "2026-12-12",
       "url": "https://developers.circle.com/cctp/concepts/supported-chains-and-domains.md"
     },
     "circle_usdc_addresses": {
       "kind": "published_authority",
-      "retrieved_on": "2026-11-14",
+      "retrieved_on": "2026-12-12",
       "url": "https://developers.circle.com/stablecoins/usdc-contract-addresses.md"
     },
     "sdk_bridge_policy": {
@@ -1175,7 +1183,7 @@
     "Source (Upfront fees)",
     "Forwarding Service"
   ],
-  "captured_at": "2026-11-14",
+  "captured_at": "2026-12-12",
   "current_cctp_domain_count": 31,
   "domains": [
     {
