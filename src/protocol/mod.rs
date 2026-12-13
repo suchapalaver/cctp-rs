@@ -8,6 +8,8 @@
 //! Transfer Protocol (CCTP), including domain identifiers, attestation responses,
 //! and v2-specific types like finality thresholds and message formats.
 
+#[cfg(test)]
+mod amount_fee_properties;
 mod attestation;
 mod domain_id;
 mod fees;
@@ -29,3 +31,11 @@ pub use finality::{FinalityThreshold, InvalidFinalityThreshold};
 pub use message::{
     BurnMessageV2, MessageHeader, ParseMessageError, ParsedV2Message, ParsedV2MessageSummary,
 };
+
+#[cfg(test)]
+pub(crate) fn enum_strategy<T>() -> proptest::sample::Select<T>
+where
+    T: strum::IntoEnumIterator + Clone + std::fmt::Debug + 'static,
+{
+    proptest::sample::select(T::iter().collect::<Vec<_>>())
+}

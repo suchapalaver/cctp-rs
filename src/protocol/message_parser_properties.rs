@@ -21,7 +21,7 @@ fn property_config() -> ProptestConfig {
 }
 
 fn domain_strategy() -> impl Strategy<Value = DomainId> {
-    prop::sample::select(DomainId::iter().collect::<Vec<_>>())
+    super::enum_strategy::<DomainId>()
 }
 
 fn raw_word_strategy() -> BoxedStrategy<FixedBytes<32>> {

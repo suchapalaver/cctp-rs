@@ -4,11 +4,12 @@
 
 //! Property checks for money-critical amount parsing and fee arithmetic.
 
-use alloy_primitives::{U256, U512};
-use cctp_rs::{
+use super::enum_strategy;
+use crate::{
     AmountError, CctpError, FeeBps, ForwardingFee, ForwardingFeeLevel, ForwardingTransferFee,
     UsdcAmount,
 };
+use alloy_primitives::{U256, U512};
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, FileFailurePersistence, RngSeed};
 
@@ -55,11 +56,12 @@ fn oracle_fee(amount: U256, fee_hundredths: u32) -> U512 {
     )
 }
 
-fn fee_level(index: u8) -> ForwardingFeeLevel {
-    match index {
-        0 => ForwardingFeeLevel::Low,
-        1 => ForwardingFeeLevel::Medium,
-        _ => ForwardingFeeLevel::High,
+// Select from the generated inputs independently of ForwardingFee::at.
+fn oracle_forwarding_fee(level: ForwardingFeeLevel, low: U256, medium: U256, high: U256) -> U256 {
+    match level {
+        ForwardingFeeLevel::Low => low,
+        ForwardingFeeLevel::Medium => medium,
+        ForwardingFeeLevel::High => high,
     }
 }
 
@@ -268,15 +270,14 @@ proptest! {
         low in u256_strategy(),
         medium in u256_strategy(),
         high in u256_strategy(),
-        level_index in 0u8..3,
+        level in enum_strategy::<ForwardingFeeLevel>(),
     ) {
-        let level = fee_level(level_index);
         let quote = ForwardingTransferFee::new(
             1_000,
             FeeBps::from_hundredths(fee_hundredths),
             ForwardingFee::new(low, medium, high),
         );
-        let forwarding_fee = quote.forward_fee().at(level);
+        let forwarding_fee = oracle_forwarding_fee(level, low, medium, high);
         let protocol_wide = oracle_fee(burn_amount, fee_hundredths);
         let combined_wide = protocol_wide + widen(forwarding_fee);
         let actual_fee = quote.minimum_max_fee(burn_amount, level);
@@ -304,15 +305,14 @@ proptest! {
         low in u256_strategy(),
         medium in u256_strategy(),
         high in u256_strategy(),
-        level_index in 0u8..3,
+        level in enum_strategy::<ForwardingFeeLevel>(),
     ) {
-        let level = fee_level(level_index);
         let quote = ForwardingTransferFee::new(
             1_000,
             FeeBps::from_hundredths(fee_hundredths),
             ForwardingFee::new(low, medium, high),
         );
-        let forwarding_fee = quote.forward_fee().at(level);
+        let forwarding_fee = oracle_forwarding_fee(level, low, medium, high);
         let actual_plan = quote.minimum_burn_plan(recipient_amount, level);
 
         if recipient_amount == U256::ZERO {

@@ -119,6 +119,7 @@ where
 
 /// Represents the status of the attestation.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 #[serde(rename_all = "snake_case")]
 pub enum AttestationStatus {
     Complete,
@@ -273,8 +274,10 @@ fn normalize_failed_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::enum_strategy;
     use proptest::prelude::*;
     use proptest::test_runner::{Config as ProptestConfig, FileFailurePersistence, RngSeed};
+    use strum::IntoEnumIterator;
 
     #[derive(Clone, Debug)]
     enum PayloadCase {
@@ -300,15 +303,6 @@ mod tests {
             failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
             ..ProptestConfig::default()
         }
-    }
-
-    fn status_strategy() -> impl Strategy<Value = AttestationStatus> {
-        prop_oneof![
-            Just(AttestationStatus::Complete),
-            Just(AttestationStatus::Pending),
-            Just(AttestationStatus::PendingConfirmations),
-            Just(AttestationStatus::Failed),
-        ]
     }
 
     fn payload_strategy() -> impl Strategy<Value = PayloadCase> {
@@ -406,7 +400,7 @@ mod tests {
 
         #[test]
         fn v1_normalization_matches_the_status_payload_partition(
-            status in status_strategy(),
+            status in enum_strategy::<AttestationStatus>(),
             attestation in payload_strategy(),
         ) {
             let expected = expected_v1_state(&status, &attestation);
@@ -421,7 +415,7 @@ mod tests {
 
         #[test]
         fn v2_normalization_matches_the_status_payload_partition(
-            status in status_strategy(),
+            status in enum_strategy::<AttestationStatus>(),
             message in payload_strategy(),
             attestation in payload_strategy(),
         ) {
@@ -518,35 +512,30 @@ mod tests {
 
     #[test]
     fn test_deserialize_all_status_variants() {
-        let complete = r#"{"status":"complete"}"#;
-        let pending = r#"{"status":"pending"}"#;
-        let pending_confirmations = r#"{"status":"pending_confirmations"}"#;
-        let failed = r#"{"status":"failed"}"#;
-
-        assert_eq!(
-            serde_json::from_str::<AttestationResponse>(complete)
-                .unwrap()
-                .status,
-            AttestationStatus::Complete
-        );
-        assert_eq!(
-            serde_json::from_str::<AttestationResponse>(pending)
-                .unwrap()
-                .status,
-            AttestationStatus::Pending
-        );
-        assert_eq!(
-            serde_json::from_str::<AttestationResponse>(pending_confirmations)
-                .unwrap()
-                .status,
-            AttestationStatus::PendingConfirmations
-        );
-        assert_eq!(
-            serde_json::from_str::<AttestationResponse>(failed)
-                .unwrap()
-                .status,
-            AttestationStatus::Failed
-        );
+        let cases = [
+            (AttestationStatus::Complete, r#"{"status":"complete"}"#),
+            (AttestationStatus::Pending, r#"{"status":"pending"}"#),
+            (
+                AttestationStatus::PendingConfirmations,
+                r#"{"status":"pending_confirmations"}"#,
+            ),
+            (AttestationStatus::Failed, r#"{"status":"failed"}"#),
+        ];
+        assert_eq!(cases.len(), AttestationStatus::iter().len());
+        for variant in AttestationStatus::iter() {
+            assert!(
+                cases.iter().any(|(expected, _)| *expected == variant),
+                "missing wire fixture for {variant:?}"
+            );
+        }
+        for (expected, json) in cases {
+            assert_eq!(
+                serde_json::from_str::<AttestationResponse>(json)
+                    .unwrap()
+                    .status,
+                expected
+            );
+        }
     }
 
     // ========================================================================

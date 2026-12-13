@@ -2780,6 +2780,7 @@ mod tests {
         //! response fails.
         use super::super::{select_v2_attestation, V2AttestationOutcome};
         use super::*;
+        use crate::protocol::enum_strategy;
         use proptest::prelude::*;
         use proptest::test_runner::{Config as ProptestConfig, FileFailurePersistence, RngSeed};
 
@@ -2814,12 +2815,7 @@ mod tests {
 
         fn raw_message_strategy() -> impl Strategy<Value = V2Message> {
             (
-                prop_oneof![
-                    Just(AttestationStatus::Complete),
-                    Just(AttestationStatus::Pending),
-                    Just(AttestationStatus::PendingConfirmations),
-                    Just(AttestationStatus::Failed),
-                ],
+                enum_strategy::<AttestationStatus>(),
                 raw_payload_strategy(),
                 raw_payload_strategy(),
             )

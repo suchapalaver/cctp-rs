@@ -315,6 +315,7 @@ impl TransferFee {
 
 /// Forwarding Service fee tier selected from Circle's route quote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 #[non_exhaustive]
 pub enum ForwardingFeeLevel {
     /// Lowest quoted forwarding fee; may provide less execution headroom.
