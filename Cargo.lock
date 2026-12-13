@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "cctp-rs"
-version = "8.0.0"
+version = "9.0.0"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",

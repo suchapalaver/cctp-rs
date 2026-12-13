@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.0.0] - 2026-12-12
+
+### Upgrading from 8.0.0
+
+Set `cctp-rs = "9"` in your manifest. Rust 1.94.1 remains the minimum.
+The migration notes under **Changed** cover checked fee calculations,
+validated message and configuration types, and typed errors.
+
 ### Security
 
 - Raised the minimum `serde_json` version to 1.0.157 to address
@@ -40,11 +48,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking (planned for 9.0.0):** made `FeeBps::apply_to_amount`,
+- **Breaking** — made `FeeBps::apply_to_amount`,
   `FeeBps::apply_to_amount_with_buffer_percent`, and
   `TransferFee::max_fee_with_buffer_percent` return typed `AmountError` values
   instead of silently wrapping fee calculations that exceed `uint256`.
-  `ForwardingTransferFee::minimum_burn_plan` now returns a typed
+  The new `ForwardingTransferFee::minimum_burn_plan` returns a typed
   `ForwardingBurnPlan` that solves the percentage fee against the final burn
   amount, contains the related fee cap and checked total, and rejects zero
   recipients or unsatisfiable fee rates. `UsdcAmount` decimal parsing now covers
@@ -60,7 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overflow.
 - Extended the Lean route model and generated Rust correspondence vectors to
   cover every newly enabled bridge network and official testnet.
-- **Breaking (planned for 9.0.0):** validated lower-level protocol metadata
+- **Breaking** — validated lower-level protocol metadata
   and provider settings at their construction boundaries. Iris Fast Transfer
   allowance timestamps now use `IrisTimestamp`, static known fees carry the
   existing unit-safe `FeeBps` type, and `ProviderConfig` prevents zero timeouts
@@ -74,14 +82,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `retry_attempts()`, `timeout()`, and `rate_limit_rps()`; and handle the
   `Result` returned by `ProviderConfig::rate_limited` and
   `ProviderConfigBuilder::build`.
-- **Breaking (planned for 9.0.0):** made `MessageHeader`, `BurnMessageV2`,
+- **Breaking** — made `MessageHeader`, `BurnMessageV2`,
   `ParsedV2Message`, and `ParsedV2MessageSummary` durable validated types.
   Their fields are private and exposed through read-only accessors;
   `MessageHeader::new` now supplies supported version 1 rather than accepting
   a caller-provided version; raw burn-body construction uses
   `BurnMessageV2::from_raw_words`; and full-message construction uses the
   domain-validating `ParsedV2Message::new`.
-- **Breaking (planned for 9.0.0):** removed `Deserialize` from parsed message
+- **Breaking** — removed `Deserialize` from parsed message
   values and summaries. Reparse canonical Circle message bytes with
   `ParsedV2Message::parse` or `ParsedV2MessageSummary::parse`. Summary JSON
   remains wire-compatible for output, but hashes, lengths, address
@@ -92,7 +100,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same-named accessor methods; remove the version argument from
   `MessageHeader::new`; replace struct literals with the constructors above;
   and retain canonical message bytes instead of deserializing summary JSON.
-- **Breaking (planned for 9.0.0):** made `PollingConfig` nonzero by
+- **Breaking** — made `PollingConfig` nonzero by
   construction. Its fields are private and exposed through `max_attempts()`
   and `poll_interval_secs()`; custom values use `try_new`,
   `try_with_max_attempts`, or `try_with_poll_interval_secs`, and serde rejects
@@ -100,12 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now accepts `Option<PollingConfig>` instead of separate optional attempt and
   interval integers, so its overrides cannot disagree or encode zero.
 
-  Migration: replace field reads with the same-named accessors, replace
-  infallible `with_*` calls with `try_*` calls, and replace
-  `wait_for_receive(message, attempts, interval)` with
+  Construction now validates both values. Remove `PollingConfig::validate()`
+  calls, use the accessors for field reads, and use `try_with_*` for updates.
+  Replace `wait_for_receive(message, Some(attempts), Some(interval))` with
   `wait_for_receive(message, Some(PollingConfig::try_new(attempts, interval)?))`.
   Pass `None` to retain chain-aware defaults.
-- **Breaking (planned for 9.0.0):** replaced the free-form `String` inside
+- **Breaking** — replaced the free-form `String` inside
   `CctpError::InvalidConfig` with the public, non-exhaustive `ConfigError`
   enum. Polling and route validation failures now preserve their category and
   relevant chain context for exact downstream matching. Funded examples use a
@@ -116,7 +124,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CctpError::InvalidConfig(message)` with typed matching on
   `CctpError::InvalidConfig(ConfigError::...)`. Keep a wildcard arm because
   both public error enums are non-exhaustive.
-- **Breaking (planned for 9.0.0):** replaced the free-form `String` inside
+- **Breaking** — replaced the free-form `String` inside
   `CctpError::InvalidAmount` with the public, non-exhaustive `AmountError`
   enum. Decimal grammar, precision, range, and zero failures now have stable
   categories, while an invalid Standard Transfer fee relationship preserves
@@ -126,7 +134,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CctpError::InvalidAmount(message)` with typed matching on
   `CctpError::InvalidAmount(AmountError::...)`. Keep a wildcard arm because
   both public error enums are non-exhaustive.
-- **Breaking (planned for 9.0.0):** replaced the private reason `String` in
+- **Breaking** — replaced the private reason `String` in
   `ParseMessageError` with a public, non-exhaustive enum covering truncated
   headers/bodies, unsupported versions, unknown source/destination domains,
   and each non-canonical EVM body word. Unknown domains now retain both the
@@ -141,6 +149,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Parsed v2 messages and summaries now identify Fast Transfers using the
+  header's requested finality. A Standard Transfer can carry a nonzero fee cap.
+  Use `ParsedV2Message::is_fast_transfer()` for transfer kind and
+  `BurnMessageV2::has_nonzero_max_fee()` for fee presence.
+- Bridge polling rejects missing, empty, and status-inconsistent Iris
+  payloads with typed attestation failures.
 - Updated CCTP v2 Standard Transfer estimates for Avalanche, Polygon PoS, and
   Sonic to Circle's current ~8-second finality guidance.
 

@@ -1,6 +1,6 @@
 [package]
 name = "cctp-rs"
-version = "8.0.0"
+version = "9.0.0"
 edition = "2021"
 rust-version = "1.94.1"
 authors = ["Joseph Livesey <jlivesey@gmail.com>"]
@@ -14,8 +14,7 @@ repository = "https://github.com/suchapalaver/cctp-rs"
 
 [dependencies]
 alloy-chains = "0.2"
-# Keep direct Alloy crates on the tested 2.4.x line. Alloy 2.4.x declares
-# Rust 1.94.1, reflected in the package rust-version above.
+# Keep the per-crate Alloy ranges compatible with the MSRV above.
 alloy-consensus = { version = ">=2.4, <2.6.0", default-features = false }
 alloy-consensus-any = { version = ">=2.4, <2.6.0", default-features = false }
 alloy-contract = { version = ">=2.4, <2.5.0", default-features = false }

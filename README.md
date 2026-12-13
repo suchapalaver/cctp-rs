@@ -223,125 +223,84 @@ compatibility. v1 has no Unichain testnet entry.
 
 ## Quick Start
 
-Add to your `Cargo.toml`:
+Upgrading from 8.x? See the [9.0.0 migration notes](https://github.com/suchapalaver/cctp-rs/blob/v9.0.0/CHANGELOG.md#900---2026-12-12)
+for changes to fee calculations, polling, parsed messages, and error handling.
+
+To validate a USDC route without a wallet or network connection, add these
+dependencies to your `Cargo.toml` and run the example with `cargo run`.
 
 ```toml
 [dependencies]
-cctp-rs = "8"
+cctp-rs = "9"
+alloy-chains = "0.2"
 ```
 
-### Basic Example
-
 ```rust
-use cctp_rs::{Cctp, CctpError};
 use alloy_chains::NamedChain;
-use alloy_primitives::{Address, U256};
-use alloy_provider::{Provider, ProviderBuilder};
+use cctp_rs::{CctpError, CctpTransferAsset, CctpV2Route};
 
-#[tokio::main]
-async fn main() -> Result<(), CctpError> {
-    // Create providers for source and destination chains
-    let eth_provider = ProviderBuilder::new()
-        .on_http("https://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY".parse()?);
-    
-    let arb_provider = ProviderBuilder::new()
-        .on_http("https://arb-mainnet.g.alchemy.com/v2/YOUR_API_KEY".parse()?);
-
-    // Set up the CCTP bridge
-    let bridge = Cctp::builder()
-        .source_chain(NamedChain::Mainnet)
-        .destination_chain(NamedChain::Arbitrum)
-        .source_provider(eth_provider)
-        .destination_provider(arb_provider)
-        .recipient("0xYourRecipientAddress".parse()?)
-        .build();
-
-    // Get contract addresses
-    let token_messenger = bridge.token_messenger_contract()?;
-    let destination_domain = bridge.destination_domain_id()?;
-    
-    println!("Token Messenger: {}", token_messenger);
-    println!("Destination Domain: {}", destination_domain);
-    
+fn main() -> Result<(), CctpError> {
+    let route = CctpV2Route::for_asset(
+        NamedChain::Mainnet,
+        NamedChain::Base,
+        CctpTransferAsset::Usdc,
+    )?;
+    println!("Source domain: {}", route.source_domain_id()?);
+    println!("Destination domain: {}", route.destination_domain_id()?);
     Ok(())
 }
 ```
 
-### Bridging USDC (V1)
+### Fetching a V1 attestation
+
+The bridge examples also use `alloy-primitives` 1.7 and `alloy-provider` 2.5.
+Pass the transaction hash of an existing burn. For V1, extract the message
+from the source receipt before polling Iris.
 
 ```rust
-use cctp_rs::{Cctp, CctpError, PollingConfig};
-use alloy_chains::NamedChain;
-use alloy_primitives::{Address, U256};
+use alloy_primitives::TxHash;
 use alloy_provider::Provider;
+use cctp_rs::{AttestationBytes, Cctp, CctpError, PollingConfig};
 
-async fn bridge_usdc_v1<P: Provider + Clone>(bridge: &Cctp<P>) -> Result<(), CctpError> {
-    // Step 1: Burn USDC on source chain (get tx hash from your burn transaction)
-    let burn_tx_hash = "0x...".parse()?;
-
-    // Step 2: Get message and message hash from the burn transaction
-    let (message, message_hash) = bridge.get_message_sent_event(burn_tx_hash).await?;
-
-    // Step 3: Wait for attestation from Circle's API
-    let attestation = bridge.get_attestation(message_hash, PollingConfig::default()).await?;
-
-    println!("V1 Bridge successful!");
-    println!("Message: {} bytes", message.len());
-    println!("Attestation: {} bytes", attestation.len());
-
-    // Step 4: Mint on destination chain using message + attestation
-    // mint_on_destination(&message, &attestation).await?;
-
-    Ok(())
+async fn v1_attestation<P: Provider + Clone>(
+    bridge: &Cctp<P>,
+    burn_tx_hash: TxHash,
+) -> Result<(Vec<u8>, AttestationBytes), CctpError> {
+    let (message, hash) = bridge.get_message_sent_event(burn_tx_hash).await?;
+    let attestation = bridge.get_attestation(hash, PollingConfig::default()).await?;
+    Ok((message, attestation))
 }
 ```
 
-### Bridging USDC (V2 - Recommended)
+### Bridging USDC with V2
+
+Build a bridge with a validated route. For an existing burn, use the canonical
+message returned by Iris. The on-chain V2 message has a zeroed nonce.
 
 ```rust
-use cctp_rs::{CctpV2Bridge, CctpError, CctpV2Route, PollingConfig, TransferMode};
 use alloy_chains::NamedChain;
-use alloy_primitives::U256;
-use alloy_provider::{Provider, ProviderBuilder};
+use alloy_primitives::{Address, TxHash};
+use alloy_provider::Provider;
+use cctp_rs::{CctpError, CctpV2Bridge, CctpV2Route, PollingConfig, TransferMode};
 
-async fn route_first_v2_bridge() -> Result<(), Box<dyn std::error::Error>> {
-    let eth_provider = ProviderBuilder::new()
-        .connect("https://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY")
-        .await?;
-    let linea_provider = ProviderBuilder::new()
-        .connect("https://linea-mainnet.g.alchemy.com/v2/YOUR_API_KEY")
-        .await?;
+async fn wait_for_standard_transfer<P: Provider + Clone>(
+    source: P,
+    destination: P,
+    recipient: Address,
+    burn_tx_hash: TxHash,
+) -> Result<(), CctpError> {
     let route = CctpV2Route::new(NamedChain::Mainnet, NamedChain::Linea)?;
-
     let bridge = CctpV2Bridge::from_route(route)
-        .source_provider(eth_provider)
-        .destination_provider(linea_provider)
-        .recipient("0xYourRecipientAddress".parse()?)
-        .transfer_mode(TransferMode::Fast { max_fee: U256::from(100) })
+        .source_provider(source)
+        .destination_provider(destination)
+        .recipient(recipient)
+        .transfer_mode(TransferMode::Standard)
         .build();
 
-    println!("Destination domain: {}", bridge.destination_domain_id()?);
-    Ok(())
-}
-
-async fn bridge_usdc_v2<P: Provider + Clone>(bridge: &CctpV2Bridge<P>) -> Result<(), CctpError> {
-    // Step 1: Burn USDC on source chain (get tx hash from your burn transaction)
-    let burn_tx_hash = "0x...".parse()?;
-
-    // Step 2: Get canonical message AND attestation from Circle's API
-    // Note: V2 returns both because the on-chain message has zeros in the nonce field
-    let (message, attestation) = bridge.get_attestation(
-        burn_tx_hash,
-        PollingConfig::fast_transfer(),  // Optimized for v2 fast transfers
-    ).await?;
-
-    println!("V2 Bridge successful!");
-    println!("Message: {} bytes", message.len());
-    println!("Attestation: {} bytes", attestation.len());
-
-    // Step 3: Mint on destination chain using message + attestation
-    // bridge.mint(message, attestation, recipient).await?;
-
+    let (message, _) = bridge
+        .get_attestation(burn_tx_hash, PollingConfig::default())
+        .await?;
+    bridge.wait_for_receive(&message, None).await?;
     Ok(())
 }
 ```
@@ -358,8 +317,8 @@ for Fast-capable sources until static fee tables are deliberately sourced.
 
 Fast Transfer availability is a **source-chain capability**, not a property of
 every CCTP v2 deployment. The bridge SDK currently supports Fast Transfer burns
-from Ethereum, Arbitrum, Base, OP Mainnet, Unichain, and Linea (plus supported
-testnets). Circle marks Avalanche, HyperEVM, Polygon PoS, Sei, and Sonic N/A
+from Ethereum, Arbitrum, Base, OP Mainnet, Unichain, Linea, World Chain, Ink,
+and Plume (plus supported testnets). Circle marks the other bridge sources N/A
 because their Standard Transfer attestation is already fast. Query
 `source_chain.supports_fast_transfer()` before presenting a fast option; fast
 fee/timing helpers and burn submission return
@@ -647,33 +606,36 @@ version-1 `cctp-forward` hook. Use `get_forwarding_fees()` immediately before
 the burn: the response keeps the percentage protocol fee distinct from
 Circle's fixed low/medium/high forwarding tiers.
 
-```rust
-use alloy_chains::NamedChain;
-use alloy_primitives::U256;
-use cctp_rs::{
-    FinalityThreshold, ForwardingFeeLevel, ForwardingServiceRoute, TransferMode,
-};
+This example uses a bridge with a Fast-capable source. It checks the global
+allowance against the full burn amount, including fees.
 
-let route = ForwardingServiceRoute::new(NamedChain::Base, NamedChain::Avalanche)?;
+```rust
+use alloy_primitives::U256;
+use cctp_rs::{FinalityThreshold, ForwardingFeeLevel, TransferMode};
+
+let route = bridge.forwarding_service_route()?;
 let recipient_amount = U256::from(10_000_000_u64); // 10 USDC
 let quote = bridge
     .get_forwarding_fees()
     .await?
     .into_iter()
     .find(|fee| fee.finality() == Some(FinalityThreshold::Fast))
-    .expect("Iris returned a Fast Transfer forwarding quote");
+    .ok_or("No Fast Transfer forwarding quote for this route")?;
 let burn_plan = quote.minimum_burn_plan(recipient_amount, ForwardingFeeLevel::Medium)?;
+let allowance = bridge.get_fast_transfer_allowance().await?;
+if !allowance.is_sufficient_for(burn_plan.burn_amount()) {
+    return Err("Insufficient Fast Transfer allowance".into());
+}
 let mode = TransferMode::FastForwarded {
     max_fee: burn_plan.max_fee(),
     hook_data: route.hook_data(),
 };
 ```
 
-Pass `mode` when building the bridge, then burn `burn_plan.burn_amount()`; the fixed
-forwarding fee and percentage protocol fee are deducted from the burn. The plan
-solves the percentage fee against that final burn amount—not the smaller
-recipient amount—and returns the least integer burn and cap that do not
-underfund the intended recipient under the selected quote. Circle recommends
+Pass `mode` when building the bridge for the same route, then burn
+`burn_plan.burn_amount()`. The plan computes the percentage fee on the final
+burn amount and includes the fixed forwarding fee. It returns the smallest
+burn and cap that cover the recipient amount at that quote. Circle recommends
 the medium tier or higher. The generic Forwarding Service requires the all-zero,
 permissionless `destinationCaller`, which the high-level bridge already
 preserves.
@@ -721,13 +683,18 @@ CCTP v2 is **permissionless** - anyone can relay a message once Circle's attesta
 
 #### Option A: Wait for Completion (Recommended)
 
-If you don't need to self-relay, just wait for the transfer to complete:
+These examples assume an existing Fast Transfer burn. For a Standard Transfer,
+use `PollingConfig::default()` when fetching the attestation.
 
 ```rust
-use cctp_rs::{CctpV2Bridge, PollingConfig};
+use alloy_primitives::TxHash;
+use alloy_provider::Provider;
+use cctp_rs::{CctpError, CctpV2Bridge, PollingConfig};
 
-async fn wait_for_transfer<P: Provider + Clone>(bridge: &CctpV2Bridge<P>) -> Result<(), CctpError> {
-    let burn_tx = bridge.burn(amount, from, usdc).await?;
+async fn wait_for_transfer<P: Provider + Clone>(
+    bridge: &CctpV2Bridge<P>,
+    burn_tx: TxHash,
+) -> Result<(), CctpError> {
     let (message, _attestation) = bridge.get_attestation(
         burn_tx,
         PollingConfig::fast_transfer(),
@@ -745,10 +712,15 @@ async fn wait_for_transfer<P: Provider + Clone>(bridge: &CctpV2Bridge<P>) -> Res
 If you want to try minting yourself but handle relayer races:
 
 ```rust
-use cctp_rs::{CctpV2Bridge, MintResult, PollingConfig};
+use alloy_primitives::{Address, TxHash};
+use alloy_provider::Provider;
+use cctp_rs::{CctpError, CctpV2Bridge, MintResult, PollingConfig};
 
-async fn self_relay<P: Provider + Clone>(bridge: &CctpV2Bridge<P>) -> Result<(), CctpError> {
-    let burn_tx = bridge.burn(amount, from, usdc).await?;
+async fn self_relay<P: Provider + Clone>(
+    bridge: &CctpV2Bridge<P>,
+    burn_tx: TxHash,
+    from: Address,
+) -> Result<(), CctpError> {
     let (message, attestation) = bridge.get_attestation(
         burn_tx,
         PollingConfig::fast_transfer(),
