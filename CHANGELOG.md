@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- V2 receipt checks, polling, and `mint_if_needed` now query `usedNonces` with
+  the attested nonce. This prevents timeouts and unnecessary mint attempts
+  after a successful relay. Callers of the low-level
+  `MessageTransmitterV2Contract::is_message_received` must pass the nonce
+  directly. Bridge receipt and mint methods reject malformed burn messages
+  and zero-nonce event placeholders before RPC. For custom non-burn messages,
+  use `MessageTransmitterV2Contract::receive_message_transaction`
+  ([#166](https://github.com/suchapalaver/cctp-rs/issues/166)).
+
 ## [9.0.0] - 2026-12-12
 
 ### Upgrading from 8.0.0

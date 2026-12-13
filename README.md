@@ -681,6 +681,11 @@ implement that Stellar/Soroban flow.
 
 CCTP v2 is **permissionless** - anyone can relay a message once Circle's attestation is available. Third-party relayers (Synapse, LI.FI, etc.) actively monitor for burns and may complete transfers before your application does. This is a feature, not a bug!
 
+Pass the canonical burn message returned by `get_attestation` to all three
+patterns below. The bridge checks the attested nonce in the destination
+contract's `usedNonces` mapping. The source `MessageSent` event still contains
+a zero nonce, which the bridge rejects before making an RPC request.
+
 #### Option A: Wait for Completion (Recommended)
 
 These examples assume an existing Fast Transfer burn. For a Standard Transfer,
@@ -739,7 +744,7 @@ async fn self_relay<P: Provider + Clone>(
 ```rust
 let is_complete = bridge.is_message_received(&message).await?;
 if is_complete {
-    println!("Transfer already completed by relayer");
+    println!("Transfer already completed");
 }
 ```
 

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2025 Semiotic AI, Inc.
+// SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
 //! `MessageTransmitterV2` contract bindings and wrapper
@@ -41,7 +42,7 @@ impl<P: Provider<Ethereum>> MessageTransmitterV2Contract<P> {
     ///
     /// # Arguments
     ///
-    /// * `message` - The message bytes from the source chain
+    /// * `message` - The canonical message bytes signed by Circle, including the assigned nonce
     /// * `attestation` - Circle's attestation signature for the message
     /// * `from_address` - Address that will submit the transaction
     ///
@@ -120,19 +121,18 @@ impl<P: Provider<Ethereum>> MessageTransmitterV2Contract<P> {
 
     /// Check if a message has been received (anti-replay protection)
     ///
-    /// Queries the `usedNonces` mapping to determine if a message has already
-    /// been processed. A non-zero value indicates the message was received.
-    ///
-    /// This is useful for checking replay protection before attempting to
-    /// receive a message on the destination chain.
+    /// Pass the 32-byte nonce from the attested [`crate::MessageHeader`] directly
+    /// to `usedNonces`. A message hash is a different key. The transmitter
+    /// reserves zero as used, so callers must exclude event placeholders.
+    /// [`crate::CctpV2Bridge::is_message_received`] validates the full message.
     pub async fn is_message_received(
         &self,
-        message_hash: [u8; 32],
+        nonce: [u8; 32],
     ) -> Result<bool, alloy_contract::Error> {
-        let nonce_status = self.instance.usedNonces(message_hash.into()).call().await?;
+        let nonce_status = self.instance.usedNonces(nonce.into()).call().await?;
 
         debug!(
-            message_hash = ?message_hash,
+            nonce = ?nonce,
             nonce_status = %nonce_status,
             is_received = !nonce_status.is_zero(),
             event = "is_message_received_checked"

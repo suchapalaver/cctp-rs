@@ -778,7 +778,8 @@ impl ParsedV2Message {
         Self::new(header, body)
     }
 
-    /// Returns the keccak256 message hash used by the destination contract.
+    /// Returns the keccak256 digest for message correlation. Destination
+    /// receipt checks use [`MessageHeader::nonce`] as the `usedNonces` key.
     #[must_use]
     pub fn message_hash(&self) -> FixedBytes<32> {
         alloy_primitives::keccak256(self.encode())
