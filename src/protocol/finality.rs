@@ -33,6 +33,7 @@ use thiserror::Error;
 /// assert_eq!(standard.as_u32(), 2000);
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(strum::EnumIter))]
 #[serde(rename_all = "snake_case")]
 #[repr(u32)]
 pub enum FinalityThreshold {
@@ -166,6 +167,7 @@ pub struct InvalidFinalityThreshold(pub u32);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strum::IntoEnumIterator;
 
     #[test]
     fn test_threshold_values() {
@@ -249,10 +251,9 @@ mod tests {
 
     #[test]
     fn test_conversion_roundtrip() {
-        for threshold in [FinalityThreshold::Fast, FinalityThreshold::Standard] {
+        for threshold in FinalityThreshold::iter() {
             let value: u32 = threshold.into();
-            let parsed = FinalityThreshold::try_from(value).unwrap();
-            assert_eq!(threshold, parsed);
+            assert_eq!(FinalityThreshold::try_from(value), Ok(threshold));
         }
     }
 }
