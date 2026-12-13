@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2026 Semiotic AI, Inc.
+// SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -41,6 +42,9 @@ use tracing_subscriber::{Layer, Registry};
 use url::Url;
 use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+#[path = "fixtures/attested_v2.rs"]
+mod attested_v2;
 
 #[derive(Debug, Clone)]
 struct CapturedField {
@@ -524,7 +528,7 @@ async fn v2_wait_for_receive_span_records_receive_timeout() {
 
     let result = bridge
         .wait_for_receive(
-            b"any message bytes",
+            &attested_v2::ATTESTED_MESSAGE,
             Some(PollingConfig::try_new(3, 1).unwrap()),
         )
         .await;

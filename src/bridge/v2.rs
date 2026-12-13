@@ -1184,10 +1184,12 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// This submits the `receiveMessage` transaction with the attestation so
     /// the destination `MessageTransmitterV2` can finalize the mint.
+    /// Rejects malformed burn messages and placeholder nonces before submission.
+    /// Use [`Self::mint_if_needed`] to check for a prior relay first.
     ///
     /// # Arguments
     ///
-    /// * `message_bytes` - The message bytes from the `MessageSent` event
+    /// * `message_bytes` - The canonical burn message from [`Self::get_attestation`]
     /// * `attestation` - Circle's attestation signature for the message
     /// * `from` - Address that will submit the transaction (needs gas on destination chain)
     ///
@@ -1218,17 +1220,21 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         attestation: AttestationBytes,
         from: Address,
     ) -> Result<TxHash> {
+        attested_nonce(&message_bytes)?;
+        self.submit_mint(message_bytes, attestation, from).await
+    }
+
+    async fn submit_mint(
+        &self,
+        message_bytes: Vec<u8>,
+        attestation: AttestationBytes,
+        from: Address,
+    ) -> Result<TxHash> {
         let message_transmitter_address = self.message_transmitter_v2_contract()?;
 
         let message_transmitter = MessageTransmitterV2Contract::new(
             message_transmitter_address,
             self.destination_provider.clone(),
-        );
-
-        let tx_request = message_transmitter.receive_message_transaction(
-            Bytes::from(message_bytes.clone()),
-            Bytes::from(attestation.clone()),
-            from,
         );
 
         info!(
@@ -1237,6 +1243,12 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             attestation_len = attestation.len(),
             version = "v2",
             event = "mint_transaction_initiated"
+        );
+
+        let tx_request = message_transmitter.receive_message_transaction(
+            Bytes::from(message_bytes),
+            Bytes::from(attestation),
+            from,
         );
 
         let pending_tx = self
@@ -1256,9 +1268,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
 
     /// Check if a message has already been received on the destination chain
     ///
-    /// This queries the on-chain `usedNonces` mapping to determine if the message
-    /// was already processed (by us or a third-party relayer). Use this to check
-    /// transfer status without attempting to mint.
+    /// Queries the destination transmitter's `usedNonces` mapping with the
+    /// attested header nonce. Malformed burn messages and zero-nonce event
+    /// placeholders fail before any RPC request.
     ///
     /// # Arguments
     ///
@@ -1281,22 +1293,25 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// }
     /// ```
     pub async fn is_message_received(&self, message: &[u8]) -> Result<bool> {
+        let nonce = attested_nonce(message)?;
+        self.is_nonce_used(nonce).await
+    }
+
+    async fn is_nonce_used(&self, nonce: FixedBytes<32>) -> Result<bool> {
         let message_transmitter_address = self.message_transmitter_v2_contract()?;
         let message_transmitter = MessageTransmitterV2Contract::new(
             message_transmitter_address,
             self.destination_provider.clone(),
         );
 
-        let message_hash: [u8; 32] = alloy_primitives::keccak256(message).into();
-
         debug!(
-            message_hash = %hex::encode(message_hash),
+            nonce = %nonce,
             version = "v2",
             event = "checking_message_received_status"
         );
 
         Ok(message_transmitter
-            .is_message_received(message_hash)
+            .is_message_received(nonce.into())
             .await?)
     }
 
@@ -1357,7 +1372,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         let max_attempts = polling_config.max_attempts();
         let poll_interval = polling_config.poll_interval_secs();
 
-        let message_hash: FixedBytes<32> = alloy_primitives::keccak256(message);
+        let nonce = attested_nonce(message)?;
+        let message_hash = alloy_primitives::keccak256(message);
         let span = spans::wait_for_receive(
             &message_hash,
             &self.source_chain,
@@ -1376,7 +1392,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             );
 
             for attempt in 1..=max_attempts {
-                if self.is_message_received(message).await? {
+                if self.is_nonce_used(nonce).await? {
                     info!(
                         attempt = attempt,
                         version = "v2",
@@ -1462,7 +1478,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         }
 
         // Attempt to mint
-        match self.mint(message_bytes.clone(), attestation, from).await {
+        match self.submit_mint(message_bytes, attestation, from).await {
             Ok(tx_hash) => {
                 info!(
                     tx_hash = %tx_hash,
@@ -2016,6 +2032,16 @@ fn select_v2_attestation(messages: &[AttestationState<V2Attestation>]) -> V2Atte
     }
 
     V2AttestationOutcome::Empty
+}
+
+fn attested_nonce(message: &[u8]) -> Result<FixedBytes<32>> {
+    let parsed = crate::ParsedV2Message::parse(message)?;
+    // MessageTransmitterV2 reserves zero as used. Querying an event
+    // placeholder would report a successful relay even before attestation.
+    if parsed.header().has_placeholder_nonce() {
+        return Err(CctpError::PlaceholderNonce);
+    }
+    Ok(parsed.header().nonce())
 }
 
 #[cfg(test)]
@@ -3249,14 +3275,23 @@ mod tests {
         //! These tests execute `is_message_received` and `mint_if_needed`, not
         //! a test-only copy of their branches.
         use super::*;
+        use crate::contracts::v2::MessageTransmitterV2;
         use alloy_json_rpc::{
             ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload,
         };
         use alloy_provider::ProviderBuilder;
         use alloy_rpc_client::RpcClient;
+        use alloy_rpc_types::TransactionRequest;
+        use alloy_sol_types::SolCall;
         use std::sync::{Arc, Mutex};
         use std::task::{Context, Poll};
         use tower::Service;
+
+        include!("../../tests/fixtures/attested_v2.rs");
+
+        const NONCE: FixedBytes<32> = alloy_primitives::b256!(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        );
 
         #[derive(Clone, Copy)]
         enum Scenario {
@@ -3309,6 +3344,14 @@ mod tests {
 
                     let payload = match method.as_str() {
                         "eth_call" => {
+                            let (tx, _): (TransactionRequest, serde::de::IgnoredAny) =
+                                serde_json::from_str(req.params().unwrap().get()).unwrap();
+                            assert_eq!(
+                                tx.to,
+                                Some(crate::CCTP_V2_MESSAGE_TRANSMITTER_MAINNET.into())
+                            );
+                            let expected = MessageTransmitterV2::usedNoncesCall(NONCE);
+                            assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
                             let value = if matches!(scenario, Scenario::AlreadyReceived) {
                                 "0x0000000000000000000000000000000000000000000000000000000000000001"
                             } else {
@@ -3374,10 +3417,82 @@ mod tests {
         async fn run(scenario: Scenario) -> (Result<MintResult>, Vec<String>) {
             let (bridge, methods) = bridge(scenario);
             let result = bridge
-                .mint_if_needed(vec![0x11; 228], vec![0x22; 65], Address::repeat_byte(0xaa))
+                .mint_if_needed(
+                    ATTESTED_MESSAGE.to_vec(),
+                    vec![0x22; 65],
+                    Address::repeat_byte(0xaa),
+                )
                 .await;
             let methods = methods.lock().expect("captured-method mutex").clone();
             (result, methods)
+        }
+
+        #[tokio::test]
+        async fn receipt_and_polling_use_the_attested_nonce() {
+            assert_ne!(NONCE, alloy_primitives::keccak256(ATTESTED_MESSAGE));
+            let (bridge, methods) = bridge(Scenario::AlreadyReceived);
+            assert!(bridge.is_message_received(&ATTESTED_MESSAGE).await.unwrap());
+            bridge
+                .wait_for_receive(
+                    &ATTESTED_MESSAGE,
+                    Some(PollingConfig::try_new(1, 1).unwrap()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(*methods.lock().unwrap(), ["eth_call", "eth_call"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn returns_receive_timeout_when_polling_exhausts() {
+            let (bridge, methods) = bridge(Scenario::MintSucceeds);
+            let err = bridge
+                .wait_for_receive(
+                    &ATTESTED_MESSAGE,
+                    Some(PollingConfig::try_new(3, 1).unwrap()),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CctpError::ReceiveTimeout));
+            assert_eq!(*methods.lock().unwrap(), ["eth_call"; 3]);
+        }
+
+        #[tokio::test]
+        async fn truncated_burn_body_fails_before_rpc_even_with_a_valid_nonce() {
+            let (bridge, methods) = bridge(Scenario::MintSucceeds);
+            let message = &ATTESTED_MESSAGE[..crate::MessageHeader::SIZE];
+            for error in [
+                bridge.is_message_received(message).await.unwrap_err(),
+                bridge.wait_for_receive(message, None).await.unwrap_err(),
+                bridge
+                    .mint_if_needed(message.to_vec(), vec![0x22; 65], Address::ZERO)
+                    .await
+                    .unwrap_err(),
+                bridge
+                    .mint(message.to_vec(), vec![0x22; 65], Address::ZERO)
+                    .await
+                    .unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    CctpError::InvalidV2Message(crate::ParseMessageError::BurnBodyTooShort {
+                        actual: 0
+                    })
+                ));
+            }
+            assert!(methods.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn placeholder_nonce_cannot_report_a_successful_relay() {
+            let (bridge, methods) = bridge(Scenario::AlreadyReceived);
+            let mut event = ATTESTED_MESSAGE;
+            event[12..44].fill(0);
+            let err = bridge
+                .mint_if_needed(event.to_vec(), vec![0x22; 65], Address::ZERO)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CctpError::PlaceholderNonce));
+            assert!(methods.lock().unwrap().is_empty());
         }
 
         #[tokio::test]
@@ -4046,106 +4161,6 @@ mod tests {
             assert!(
                 captured.lock().expect("captured-request mutex").is_empty(),
                 "unsupported asset routes must fail before eth_sendTransaction"
-            );
-        }
-    }
-
-    mod wait_for_receive_timeout {
-        //! Regression coverage for #217: when polling exhausts the
-        //! attempt budget, `wait_for_receive` must return the receive-
-        //! specific timeout variant. `AttestationTimeout` would be
-        //! misleading — attestation is already complete by the time the
-        //! caller is waiting on the destination receipt.
-        use super::*;
-        use alloy_json_rpc::{RequestPacket, Response, ResponsePacket, ResponsePayload};
-        use alloy_provider::ProviderBuilder;
-        use alloy_rpc_client::RpcClient;
-        use std::sync::{Arc, Mutex};
-        use std::task::{Context, Poll};
-        use tower::Service;
-
-        /// Tower service that responds to every `eth_call` with an ABI-
-        /// encoded `false`, simulating a destination chain that never
-        /// observes the message as received.
-        #[derive(Clone, Default)]
-        struct AlwaysFalseEthCallTransport {
-            call_count: Arc<Mutex<u32>>,
-        }
-
-        impl Service<RequestPacket> for AlwaysFalseEthCallTransport {
-            type Response = ResponsePacket;
-            type Error = alloy_transport::TransportError;
-            type Future = alloy_transport::TransportFut<'static>;
-
-            fn poll_ready(
-                &mut self,
-                _cx: &mut Context<'_>,
-            ) -> Poll<std::result::Result<(), Self::Error>> {
-                Poll::Ready(Ok(()))
-            }
-
-            fn call(&mut self, req: RequestPacket) -> Self::Future {
-                let call_count = self.call_count.clone();
-                Box::pin(async move {
-                    let RequestPacket::Single(req) = req else {
-                        panic!("wait_for_receive does not issue batch requests");
-                    };
-                    let id = req.id().clone();
-                    assert_eq!(
-                        req.method(),
-                        "eth_call",
-                        "wait_for_receive's polling loop only issues eth_call",
-                    );
-                    *call_count.lock().expect("call-count mutex") += 1;
-                    // `is_message_received` calls `usedNonces(bytes32) returns
-                    // (uint256)` and interprets a non-zero return as "received".
-                    // 32 zero bytes decodes to `U256::ZERO`, which the SDK
-                    // maps to "not received" — exactly the state we want to
-                    // pin so the polling loop runs to exhaustion.
-                    let unused_nonce_json =
-                        "\"0x0000000000000000000000000000000000000000000000000000000000000000\"";
-                    let raw =
-                        serde_json::value::RawValue::from_string(unused_nonce_json.to_string())
-                            .expect("static unused-nonce JSON parses");
-                    Ok(ResponsePacket::Single(Response {
-                        id,
-                        payload: ResponsePayload::Success(raw),
-                    }))
-                })
-            }
-        }
-
-        #[tokio::test(flavor = "current_thread", start_paused = true)]
-        async fn returns_receive_timeout_when_polling_exhausts() {
-            let transport = AlwaysFalseEthCallTransport::default();
-            let call_count = transport.call_count.clone();
-            let provider = ProviderBuilder::new()
-                .disable_recommended_fillers()
-                .connect_client(RpcClient::new(transport, true));
-            let bridge = CctpV2::builder()
-                .source_chain(NamedChain::Mainnet)
-                .destination_chain(NamedChain::Linea)
-                .source_provider(provider.clone())
-                .destination_provider(provider)
-                .recipient(Address::ZERO)
-                .build();
-
-            let err = bridge
-                .wait_for_receive(
-                    b"any message bytes",
-                    Some(PollingConfig::try_new(3, 1).unwrap()),
-                )
-                .await
-                .expect_err("polling against a destination that never reports receipt must error");
-
-            assert!(
-                matches!(err, CctpError::ReceiveTimeout),
-                "wait_for_receive must return ReceiveTimeout, not AttestationTimeout: {err:?}",
-            );
-            assert_eq!(
-                *call_count.lock().expect("call-count mutex"),
-                3,
-                "polling must exhaust the configured attempt budget before timing out",
             );
         }
     }

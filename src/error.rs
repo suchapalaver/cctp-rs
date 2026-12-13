@@ -237,6 +237,14 @@ pub enum CctpError {
     #[error("Attestation failed: {0}")]
     AttestationFailed(AttestationFailureKind),
 
+    /// The supplied v2 burn message failed canonical wire-format validation.
+    #[error(transparent)]
+    InvalidV2Message(#[from] crate::ParseMessageError),
+
+    /// A source-chain event still has the zero nonce reserved by the transmitter.
+    #[error("CCTP v2 message has a placeholder nonce, use the attested message from Iris")]
+    PlaceholderNonce,
+
     /// The source-chain RPC returned no receipt for the given transaction
     /// hash. The transaction may not have been mined yet, may have been
     /// dropped, or the queried node may not have indexed it.
