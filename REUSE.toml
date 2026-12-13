@@ -109,9 +109,9 @@ SPDX-FileCopyrightText = [
 ]
 SPDX-License-Identifier = "Apache-2.0"
 
-# Verification architecture review docs
+# Testing and verification guides
 [[annotations]]
-path = "verification/architecture.md"
+path = ["testing-guidelines.md", "verification/architecture.md"]
 SPDX-FileCopyrightText = "2026 Joseph Livesey <jlivesey@gmail.com>"
 SPDX-License-Identifier = "Apache-2.0"
 

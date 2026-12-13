@@ -255,7 +255,8 @@ Most tests live inline under `#[cfg(test)]` beside the code they verify. Use
 `rstest` for parameterized cases and `insta` when snapshotting stable URL or
 message output. Test business logic, parsing edge cases, and protocol
 regressions — avoid trivial tests that only restate Rust or dependency
-behavior. `testing-guidelines.md` is the reference for what is worth testing.
+behavior. See the [testing guidelines](testing-guidelines.md) for choosing
+tests, reproducing property failures, and keeping live checks separate.
 
 ## Commits and pull requests
 

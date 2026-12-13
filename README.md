@@ -761,16 +761,8 @@ Check out the [`examples/`](examples/) directory for complete working examples:
 - [`attestation_monitoring.rs`](examples/attestation_monitoring.rs) - Monitor attestation status
 - [`multi_chain.rs`](examples/multi_chain.rs) - Bridge across multiple chains
 
-Run examples with:
-
-```bash
-# Recommended: Run v2 integration validation
-cargo run --example v2_integration_validation
-
-# Or run specific examples
-cargo run --example v2_fast_transfer
-cargo run --example basic_bridge
-```
+Start with [offline validation](#integration-validation). The
+[live testnet examples](#live-testnet-testing) require a testnet wallet.
 
 ## Contributing
 
@@ -793,15 +785,17 @@ Do not use rebase merge for this repository.
 
 ## Testing
 
-### Unit Tests
+See the [testing guidelines](testing-guidelines.md) for choosing tests,
+reproducing failures and deciding which checks belong in CI.
 
-Run the full test suite with:
+### Default test suite
 
 ```bash
-cargo test --all-features
+cargo test --locked --all-features
 ```
 
-The default, network-free tests validate:
+The default tests use local mock servers and require no external services.
+They cover the following behavior.
 
 - Contract method selection logic
 - Domain ID resolution and mapping
@@ -814,15 +808,11 @@ The default, network-free tests validate:
 
 ### Integration Validation
 
-We provide comprehensive runnable examples that validate the complete v2 API without requiring network access:
+Check v2 configuration and asset support without a wallet or live RPC calls.
 
 ```bash
-# Validate all v2 configurations (no network required)
 cargo run --example v2_integration_validation
-
-# Educational examples showing complete flows
-cargo run --example v2_standard_transfer
-cargo run --example v2_fast_transfer
+cargo run --example v2_asset_support
 ```
 
 The `v2_integration_validation` example validates:
@@ -863,42 +853,39 @@ For opt-in pre-release validation on testnet:
 2. Set `TESTNET_PRIVATE_KEY` and either `TESTNET_API_KEY` or full RPC URL overrides.
 3. Optionally set `SOURCE_CHAIN` and `DESTINATION_CHAIN`. Defaults are `arbitrum-sepolia` -> `base-sepolia`; built-in aliases are `sepolia`, `arbitrum-sepolia`, `base-sepolia`, `optimism-sepolia`, `avalanche-fuji`, and `polygon-amoy`. For the Fast Transfer example, choose `sepolia`, `arbitrum-sepolia`, `base-sepolia`, or `optimism-sepolia` as the source; Avalanche Fuji and Polygon Amoy are Standard-only sources but remain valid destinations.
 4. Fund the wallet with native testnet gas token on both chains and source-chain USDC from [Circle's faucet](https://faucet.circle.com).
-5. Run a dry-run balance and configuration check:
+5. Check balances and configuration with transaction submission disabled.
 
 ```bash
-cargo run --example v2_fast_transfer
+EXECUTE_TRANSFER=false cargo run --example v2_fast_transfer
 ```
 
-6. Execute the funded fast-transfer path only when ready:
+6. Execute the funded fast-transfer path only when ready.
 
 ```bash
 EXECUTE_TRANSFER=true cargo run --example v2_fast_transfer
 ```
 
-Example alternate route:
+To check a different route without submitting a transfer, override both chains.
 
 ```bash
+EXECUTE_TRANSFER=false \
 SOURCE_CHAIN=sepolia \
 DESTINATION_CHAIN=base-sepolia \
 cargo run --example v2_fast_transfer
 ```
 
-For a standard-finality transfer, use `cargo run --example testnet_validation`
-with the same environment variables. Both examples check balances and allowance,
-submit approval when needed, burn USDC, poll Iris for the canonical v2 message
+For Standard Transfer, use `EXECUTE_TRANSFER=false cargo run --example testnet_validation`
+to preflight the same settings. Set the flag to `true` for a single run only
+when ready to submit. Both examples check balances during preflight.
+With execution enabled, they check allowance, submit approval when needed,
+burn USDC, poll Iris for the canonical v2 message
 and attestation, then call `mint_if_needed` so a third-party relayer completing
 the transfer first is treated as success. They refuse mainnet routes; set
 `SOURCE_USDC_ADDRESS` or `DESTINATION_USDC_ADDRESS` only when testing a supported
 testnet before its USDC address has been added to the example allowlist.
 
-**Note**: Integration tests requiring Circle's Iris API and live blockchains are not run in CI due to:
-
-- Cost (gas fees on every test run)
-- Time (10-15 minutes per transfer for attestation)
-- Flakiness (network dependencies and rate limits)
-- Complexity (requires funded wallets with private keys)
-
-Instead, we validate via extensive unit tests and runnable examples. This approach ensures reliability while maintaining fast CI/CD pipelines.
+Funded transfers run manually outside CI. The separate Live CCTP Fee Smoke
+workflow only reads Iris fee and allowance endpoints.
 
 ## License
 

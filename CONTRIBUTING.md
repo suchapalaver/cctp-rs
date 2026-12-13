@@ -69,34 +69,20 @@ Follow conventional commit format:
 
 ## Testing
 
-We maintain comprehensive test coverage. Please ensure:
+Use the [testing guidelines](testing-guidelines.md) to choose a test for
+the behavior you changed. For a bug fix, reproduce the failure before the
+fix and keep the smallest useful case as a regression test.
 
-1. **Unit Tests**: Add tests for all new functionality
-
-```bash
-cargo test
-```
-
-2. **Integration Tests**: Test end-to-end flows when applicable
-
-3. **Documentation Tests**: Ensure all code examples in docs work
+Run the locked suite (including doctests) and compile the examples locally.
 
 ```bash
-cargo test --doc
+cargo test --locked --all-features
+cargo build --locked --all-features --examples
 ```
 
-4. **Examples**: Verify examples compile and run
-
-```bash
-cargo build --examples
-```
-
-### Test Guidelines
-
-- Write clear, descriptive test names
-- Test both success and error cases
-- Use `rstest` for parameterized tests
-- Mock external dependencies when appropriate
+Keep default tests independent of live services. The
+[README](README.md#testing) covers offline examples, live fee checks and
+opt-in funded testnet runs.
 
 ## Code Style
 
