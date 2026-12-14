@@ -70,8 +70,7 @@ behavior.
   wrapper caller; Stellar's separate `CctpForwarder` flow requires its full
   32-byte contract ID as both mint recipient and destination caller. The
   current restricted transaction builders still take an EVM `Address` mint
-  recipient and do not implement that Stellar flow; it remains tracked in
-  #30.
+  recipient. Stellar remains parser-only under the scope decided in #30.
 - **Mainnet vs testnet hit different Iris hosts** (`iris-api.circle.com` vs
   `iris-api-sandbox.circle.com`). Selection is automatic from the chain — but
   if you stub the API in tests, stub both.

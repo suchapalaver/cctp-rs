@@ -142,14 +142,13 @@ V1 legacy-only Noble (4) domain. The parser table tracks
 the current 31-domain CCTP table; bridge routing remains a separate,
 validated support boundary.
 
-The public protocol currency roadmap is tracked in
-[#35](https://github.com/suchapalaver/cctp-rs/issues/35), including
-fast-transfer capability drift, Forwarding Service and Stellar-safe
-flows, current EVM route coverage,
-non-USDC Iris fee endpoint drift
-([#53](https://github.com/suchapalaver/cctp-rs/issues/53)), and an
-automated drift check. USDC Fast Transfer allowance preflight is
-implemented via `get_fast_transfer_allowance()`.
+The [public roadmap](https://github.com/suchapalaver/cctp-rs/issues/35)
+links the decisions behind the route matrix and tracks protocol changes.
+The bridge supports EVM forwarding. Stellar remains parser-only because its
+inbound `CctpForwarder` flow needs a different recipient and caller encoding.
+Use `get_fast_transfer_allowance()` for USDC. Non-USDC Iris fee and
+allowance endpoints remain tracked in
+[#53](https://github.com/suchapalaver/cctp-rs/issues/53).
 
 Maintainers can run the drift check locally with:
 
