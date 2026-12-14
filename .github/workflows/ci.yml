@@ -105,6 +105,9 @@ jobs:
       - name: Test maintenance scripts
         run: python3 -B -m unittest discover -s scripts/tests -p 'test_*.py'
 
+      - name: Test funded example logic with mock providers
+        run: cargo test --locked --all-features --example testnet_validation --example v2_fast_transfer
+
       - name: Build
         run: cargo build --locked --all-targets --all-features --verbose
 
