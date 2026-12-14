@@ -880,15 +880,20 @@ cargo run --example v2_fast_transfer
 
 For Standard Transfer, use `EXECUTE_TRANSFER=false cargo run --example testnet_validation`
 to preflight the same settings. Set the flag to `true` for a single run only
-when ready to submit. Both examples check balances during preflight.
-With execution enabled, they check allowance, submit approval when needed,
-burn USDC, poll Iris for the canonical v2 message
-and attestation, then call `mint_if_needed` so a third-party relayer completing
-the transfer first is treated as success. They refuse mainnet routes; set
+when ready to submit. Both examples verify the RPC chain IDs and balances.
+With execution enabled, they require successful source receipts for any
+approval and the burn, then fetch the canonical message from Iris.
+After `mint_if_needed`, they use `wait_for_receive` to confirm the destination
+has consumed the attested nonce before reporting success, including when a
+third party relays first. See the [validation guide](TESTNET_VALIDATION.md)
+for confirmation limits and recovery after a timeout.
+
+Both examples refuse mainnet routes. Set
 `SOURCE_USDC_ADDRESS` or `DESTINATION_USDC_ADDRESS` only when testing a supported
 testnet before its USDC address has been added to the example allowlist.
 
-Funded transfers run manually outside CI. The separate Live CCTP Fee Smoke
+CI runs the examples' unit tests with mock providers. Funded transfers run
+manually outside CI. The separate Live CCTP Fee Smoke
 workflow only reads Iris fee and allowance endpoints.
 
 ## License

@@ -5,7 +5,7 @@
 use std::{env, fmt::Display, str::FromStr};
 
 use alloy_chains::NamedChain;
-use alloy_primitives::{address, Address};
+use alloy_primitives::{address, Address, TxHash, U256};
 use cctp_rs::{CctpError, CctpV2Route};
 use thiserror::Error;
 use url::Url;
@@ -14,12 +14,39 @@ pub const DEFAULT_SOURCE_CHAIN: NamedChain = NamedChain::ArbitrumSepolia;
 pub const DEFAULT_DESTINATION_CHAIN: NamedChain = NamedChain::BaseSepolia;
 pub const DEFAULT_TRANSFER_AMOUNT: u64 = 1_000_000;
 pub const MIN_NATIVE_BALANCE_WEI: u64 = 1_000_000_000_000_000;
-pub const MIN_USDC_BALANCE: u64 = 1_000_000;
 
 #[derive(Debug, Error)]
 pub enum FundedV2Error {
     #[error(transparent)]
     Cctp(#[from] CctpError),
+    #[error("set TESTNET_PRIVATE_KEY to a valid testnet signing key")]
+    InvalidSigningKey,
+    #[error("funded examples require the Iris sandbox")]
+    UnexpectedIrisHost,
+    #[error("could not verify the RPC chain ID for {chain}")]
+    ChainId {
+        chain: NamedChain,
+        #[source]
+        source: alloy_transport::TransportError,
+    },
+    #[error("expected {chain} (chain ID {expected}), RPC returned chain ID {actual}")]
+    WrongNetwork {
+        chain: NamedChain,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("need at least 0.001 native gas token on both testnets and 1 USDC on the source")]
+    InsufficientFunds,
+    #[error("Fast Transfer allowance {available} is below the burn amount {required}")]
+    InsufficientFastAllowance { available: U256, required: U256 },
+    #[error("could not confirm source transaction {tx_hash}, check its receipt before retrying")]
+    Receipt {
+        tx_hash: TxHash,
+        #[source]
+        source: alloy_provider::PendingTransactionError,
+    },
+    #[error("source transaction {tx_hash} reverted")]
+    Reverted { tx_hash: TxHash },
     #[error("funded examples refuse mainnet routes; use testnet source and destination chains")]
     MainnetRoute,
     #[error(
@@ -101,14 +128,6 @@ impl FundedV2Route {
 
     pub fn destination_chain(&self) -> NamedChain {
         self.route.destination_chain()
-    }
-
-    pub fn source_tx_url(&self, tx_hash: impl Display) -> String {
-        tx_url(self.source_chain(), tx_hash)
-    }
-
-    pub fn destination_tx_url(&self, tx_hash: impl Display) -> String {
-        tx_url(self.destination_chain(), tx_hash)
     }
 }
 
@@ -266,7 +285,7 @@ fn alchemy_host(chain: NamedChain) -> Option<&'static str> {
     })
 }
 
-fn tx_url(chain: NamedChain, tx_hash: impl Display) -> String {
+pub fn tx_url(chain: NamedChain, tx_hash: impl Display) -> String {
     match tx_explorer_base(chain) {
         Some(base_url) => format!("{base_url}/tx/{tx_hash}"),
         None => tx_hash.to_string(),
