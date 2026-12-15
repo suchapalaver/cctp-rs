@@ -15,7 +15,8 @@ repository = "https://github.com/suchapalaver/cctp-rs"
 [dependencies]
 alloy-chains = "0.2"
 # Keep the per-crate Alloy ranges compatible with the MSRV above.
-alloy-consensus = { version = ">=2.4, <2.6.0", default-features = false }
+# alloy-eips 2.6.1 exposes a total EIP-8141 fee cap that consensus 2.5 cannot read.
+alloy-consensus = { version = ">=2.6.1, <2.7.0", default-features = false }
 alloy-consensus-any = { version = ">=2.4, <2.6.0", default-features = false }
 alloy-contract = { version = ">=2.4, <2.6.0", default-features = false }
 alloy-eips = { version = ">=2.4, <2.7.0", default-features = false }
