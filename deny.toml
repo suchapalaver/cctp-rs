@@ -1,5 +1,6 @@
 [graph]
 targets = []
+all-features = true
 
 [licenses]
 version = 2
@@ -19,6 +20,9 @@ allow = [
 [bans]
 multiple-versions = "allow"
 wildcards = "allow"
+deny = [
+    { name = "chrono", reason = "Keep chrono inactive while it is unmaintained (RUSTSEC-2026-0543, #162)" },
+]
 
 [advisories]
 version = 2
