@@ -618,6 +618,10 @@
         "blockchain": "Base"
       },
       {
+        "address": "InstrumentId.id: USDC InstrumentId.admin: usdc-admin::1220c1db488129c2daccd3c272d176a80a5b4b06e0079d6c0f2c4068bbba53019b75",
+        "blockchain": "Canton"
+      },
+      {
         "address": "0xceba9300f2b948710d2653dd7b07f33a8b32118c",
         "blockchain": "Celo"
       },
@@ -772,6 +776,10 @@
         "blockchain": "Base Sepolia"
       },
       {
+        "address": "InstrumentId.id: USDC InstrumentId.admin: usdc-admin::1220d549a91ef0e67049bef3be7a45d6b008567d748e58b3aeb1f811b1adc3da706a",
+        "blockchain": "Canton TestNet"
+      },
+      {
         "address": "0x01c5c0122039549ad1493b8220cabedd739bc44e",
         "blockchain": "Celo Sepolia"
       },
@@ -908,22 +916,22 @@
   "authority_sources": {
     "circle_cctp_contracts": {
       "kind": "published_authority",
-      "retrieved_on": "2026-12-12",
+      "retrieved_on": "2026-12-22",
       "url": "https://developers.circle.com/cctp/references/contract-addresses.md"
     },
     "circle_eurc_addresses": {
       "kind": "published_authority",
-      "retrieved_on": "2026-12-12",
+      "retrieved_on": "2026-12-22",
       "url": "https://developers.circle.com/stablecoins/eurc-contract-addresses.md"
     },
     "circle_supported_chains": {
       "kind": "published_authority",
-      "retrieved_on": "2026-12-12",
-      "url": "https://developers.circle.com/cctp/concepts/supported-chains-and-domains.md"
+      "retrieved_on": "2026-12-22",
+      "url": "https://developers.circle.com/crosschain-transfers/supported-blockchains.md"
     },
     "circle_usdc_addresses": {
       "kind": "published_authority",
-      "retrieved_on": "2026-12-12",
+      "retrieved_on": "2026-12-22",
       "url": "https://developers.circle.com/stablecoins/usdc-contract-addresses.md"
     },
     "sdk_bridge_policy": {
@@ -962,6 +970,7 @@
       "blockchain": "Aptos",
       "fast_transfer": null,
       "forwarding_service": false,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -969,6 +978,7 @@
       "blockchain": "Arbitrum",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -976,6 +986,7 @@
       "blockchain": "Arc",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -983,6 +994,7 @@
       "blockchain": "Avalanche",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -990,6 +1002,7 @@
       "blockchain": "Base",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -997,6 +1010,7 @@
       "blockchain": "BNB Smart Chain",
       "fast_transfer": null,
       "forwarding_service": false,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1004,6 +1018,7 @@
       "blockchain": "Codex",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1011,13 +1026,15 @@
       "blockchain": "Cronos",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
-      "upfront_fees": false
+      "upfront_fees": true
     },
     {
       "blockchain": "EDGE",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1025,6 +1042,7 @@
       "blockchain": "Ethereum",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1032,6 +1050,7 @@
       "blockchain": "HyperEVM",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1039,6 +1058,7 @@
       "blockchain": "Injective",
       "fast_transfer": null,
       "forwarding_service": false,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1046,6 +1066,7 @@
       "blockchain": "Ink",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1053,6 +1074,7 @@
       "blockchain": "Linea",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1060,6 +1082,7 @@
       "blockchain": "Monad",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1067,6 +1090,7 @@
       "blockchain": "Morph",
       "fast_transfer": true,
       "forwarding_service": false,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1074,6 +1098,7 @@
       "blockchain": "OP Mainnet",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1081,6 +1106,7 @@
       "blockchain": "Pharos",
       "fast_transfer": null,
       "forwarding_service": false,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1088,13 +1114,15 @@
       "blockchain": "Plasma",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
-      "upfront_fees": false
+      "upfront_fees": true
     },
     {
       "blockchain": "Plume",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1102,6 +1130,7 @@
       "blockchain": "Polygon PoS",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1109,6 +1138,7 @@
       "blockchain": "Sei",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1116,6 +1146,7 @@
       "blockchain": "Solana",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1123,6 +1154,7 @@
       "blockchain": "Sonic",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1130,6 +1162,7 @@
       "blockchain": "Starknet",
       "fast_transfer": true,
       "forwarding_service": false,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1137,6 +1170,7 @@
       "blockchain": "Stellar",
       "fast_transfer": null,
       "forwarding_service": false,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1144,6 +1178,7 @@
       "blockchain": "Sui",
       "fast_transfer": null,
       "forwarding_service": false,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1151,6 +1186,7 @@
       "blockchain": "Unichain",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1158,6 +1194,7 @@
       "blockchain": "World Chain",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": true,
       "standard_transfer": true,
       "upfront_fees": true
     },
@@ -1165,6 +1202,7 @@
       "blockchain": "X Layer",
       "fast_transfer": true,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": false
     },
@@ -1172,18 +1210,21 @@
       "blockchain": "XDC",
       "fast_transfer": null,
       "forwarding_service": true,
+      "non_usdc_deployment": false,
       "standard_transfer": true,
       "upfront_fees": true
     }
   ],
   "capability_columns": [
     "Blockchain",
-    "Source (Standard transfer)",
-    "Source (Fast transfer)",
-    "Source (Upfront fees)",
-    "Forwarding Service"
+    "Domain ID",
+    "Standard Transfer",
+    "Fast Transfer",
+    "Upfront fees",
+    "Forwarding Service",
+    "CCTP for non-USDC"
   ],
-  "captured_at": "2026-12-12",
+  "captured_at": "2026-12-22",
   "current_cctp_domain_count": 31,
   "domains": [
     {
@@ -1770,7 +1811,7 @@
       "token_name": null
     }
   ],
-  "source": "https://developers.circle.com/cctp/concepts/supported-chains-and-domains.md",
+  "source": "https://developers.circle.com/crosschain-transfers/supported-blockchains.md",
   "tokens": {
     "usdc": {
       "availability": "all_except",
