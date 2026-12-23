@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - V2 `mint_if_needed` now rechecks the attested nonce on the destination
   after a submission error suggests a relayer race. If the nonce is still
-  unused or the check fails, callers receive the original submission error.
+  unused, the check fails or the 30-second recheck times out, callers
+  receive the original submission error.
   This prevents unrelated account nonce errors from being reported as
   `AlreadyRelayed` ([#182](https://github.com/suchapalaver/cctp-rs/issues/182)).
 

@@ -1437,8 +1437,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// Submit a mint only if the destination transmitter reports the attested nonce as unused.
     ///
     /// If submission fails with a [possible relay error](CctpError::is_already_relayed),
-    /// this checks the same nonce once more. An unused nonce or failed recheck
-    /// returns the original submission error. The mint is never resubmitted.
+    /// this checks the same nonce once more, with a 30-second timeout on that
+    /// read. An unused nonce, failed read or timeout returns the original
+    /// submission error. The mint is never resubmitted.
     ///
     /// # Arguments
     ///
@@ -1487,10 +1488,15 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                 );
                 Ok(MintResult::Minted(tx_hash))
             }
-            Err(e) => {
+            Err(e) if e.is_already_relayed() => {
                 // The error may refer to the sender's account nonce. Only a
                 // positive CCTP receipt can supersede the submission error.
-                if e.is_already_relayed() && matches!(self.is_nonce_used(nonce).await, Ok(true)) {
+                let recheck = tokio::time::timeout(
+                    Duration::from_secs(crate::DEFAULT_TIMEOUT_SECS),
+                    self.is_nonce_used(nonce),
+                )
+                .await;
+                if matches!(recheck, Ok(Ok(true))) {
                     info!(
                         original_error = %e,
                         version = "v2",
@@ -1501,6 +1507,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                     Err(e)
                 }
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -3303,6 +3310,7 @@ mod tests {
             MisleadingRpcData,
             MisleadingLocalError,
             RecheckFails,
+            RecheckStalls,
             MintFails,
         }
 
@@ -3349,6 +3357,22 @@ mod tests {
                         sent
                     };
 
+                    if method == "eth_sendTransaction" {
+                        let (tx,): (TransactionRequest,) =
+                            serde_json::from_str(req.params().unwrap().get()).unwrap();
+                        assert_eq!(
+                            tx.to,
+                            Some(crate::CCTP_V2_MESSAGE_TRANSMITTER_MAINNET.into())
+                        );
+                        assert_eq!(tx.from, Some(Address::repeat_byte(0xaa)));
+                        let call = MessageTransmitterV2::receiveMessageCall::abi_decode(
+                            tx.input.input().unwrap().as_ref(),
+                        )
+                        .unwrap();
+                        assert_eq!(call.message.as_ref(), &ATTESTED_MESSAGE);
+                        assert_eq!(call.attestation.as_ref(), &[0x22; 65]);
+                    }
+
                     let payload = match method {
                         "eth_call" => {
                             let (tx, _): (TransactionRequest, serde::de::IgnoredAny) =
@@ -3360,6 +3384,7 @@ mod tests {
                             let expected = MessageTransmitterV2::usedNoncesCall(NONCE);
                             assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
                             let value = match (scenario, after_send) {
+                                (Scenario::RecheckStalls, true) => return std::future::pending().await,
                                 (Scenario::RecheckFails, true) => {
                                     return Err(RpcError::local_usage_str("receipt check failed"));
                                 }
@@ -3378,13 +3403,13 @@ mod tests {
                                 message: "execution reverted: nonce already used".into(),
                                 data: None,
                             }),
-                            Scenario::SenderNonceUsed | Scenario::RecheckFails => {
-                                ResponsePayload::Failure(ErrorPayload {
-                                    code: -32000,
-                                    message: "sender account nonce already used".into(),
-                                    data: None,
-                                })
-                            }
+                            Scenario::SenderNonceUsed
+                            | Scenario::RecheckFails
+                            | Scenario::RecheckStalls => ResponsePayload::Failure(ErrorPayload {
+                                code: -32000,
+                                message: "sender account nonce already used".into(),
+                                data: None,
+                            }),
                             Scenario::MisleadingRpcData => ResponsePayload::Failure(ErrorPayload {
                                 code: -32001,
                                 message: "transaction rejected".into(),
@@ -3544,9 +3569,17 @@ mod tests {
         #[rstest]
         #[case::still_unused(Scenario::SenderNonceUsed)]
         #[case::recheck_failed(Scenario::RecheckFails)]
-        #[tokio::test]
+        #[case::recheck_stalled(Scenario::RecheckStalls)]
+        #[tokio::test(start_paused = true)]
         async fn sender_nonce_error_does_not_confirm_receipt(#[case] scenario: Scenario) {
-            let result = run_with_recheck(scenario).await;
+            // A missing recovery deadline must fail the test instead of hanging it.
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(31), run_with_recheck(scenario))
+                .await
+                .expect("the recheck must finish within the 30-second recovery budget");
+            if matches!(scenario, Scenario::RecheckStalls) {
+                assert!(start.elapsed() >= Duration::from_secs(30));
+            }
             let err = result.expect_err("the CCTP nonce was never observed as used");
             assert!(matches!(err, CctpError::Rpc(RpcError::ErrorResp(payload))
                 if payload.code == -32000 && payload.message == "sender account nonce already used"));

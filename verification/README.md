@@ -168,9 +168,11 @@ The lifecycle slice uses a staged combination:
 The Lean event `relayerWonRace` assumes a confirmed destination receipt.
 In Rust, a possible race reported by `CctpError::is_already_relayed` triggers
 one more `usedNonces` read in `mint_if_needed`. Only a positive result for
-the same attested nonce maps to `relayerWonRace`. An unused nonce or a failed
-read maps to `mintFailed` and preserves the submission error. The RPC tests
-check this mapping. Lean takes those observations as inputs.
+the same attested nonce maps to `relayerWonRace`. An unused nonce, a failed
+read or a 30-second recheck timeout maps to `mintFailed` and preserves the
+submission error. The RPC tests check this mapping and decode the submitted
+`receiveMessage` call to verify the message and attestation. Lean takes the
+observations as inputs.
 
 TLA+ or Alloy would add another model translation without expanding the useful
 state space for this finite decision system, so they are not used in this
