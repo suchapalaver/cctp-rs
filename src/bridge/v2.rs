@@ -36,9 +36,9 @@ use super::transfer_mode::TransferMode;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "tx_hash", rename_all = "snake_case")]
 pub enum MintResult {
-    /// We successfully minted (includes the transaction hash)
+    /// The provider returned a transaction hash. Execution is still unconfirmed.
     Minted(TxHash),
-    /// Already relayed by a third party (transfer was successful)
+    /// The destination transmitter reported the attested nonce as used.
     AlreadyRelayed,
 }
 
@@ -1434,11 +1434,11 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         .await
     }
 
-    /// Attempt to mint, gracefully handling if already relayed
+    /// Submit a mint only if the destination transmitter reports the attested nonce as unused.
     ///
-    /// This is the recommended method for production use. It uses a **conservative**
-    /// strategy: always checks [`Self::is_message_received`] before attempting to mint.
-    /// This avoids wasted gas on failed transactions when relayers are active.
+    /// If submission fails with a [possible relay error](CctpError::is_already_relayed),
+    /// this checks the same nonce once more. An unused nonce or failed recheck
+    /// returns the original submission error. The mint is never resubmitted.
     ///
     /// # Arguments
     ///
@@ -1448,8 +1448,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// # Returns
     ///
-    /// * `Ok(MintResult::Minted(tx_hash))` if we successfully minted
-    /// * `Ok(MintResult::AlreadyRelayed)` if a relayer completed the transfer
+    /// * `Ok(MintResult::Minted(tx_hash))` on submission, without waiting for execution
+    /// * `Ok(MintResult::AlreadyRelayed)` if either check observes the nonce as used
     ///
     /// # Example
     ///
@@ -1461,8 +1461,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// ).await?;
     ///
     /// match bridge.mint_if_needed(message, attestation, from).await? {
-    ///     MintResult::Minted(tx) => println!("We minted: {tx}"),
-    ///     MintResult::AlreadyRelayed => println!("Relayer completed it!"),
+    ///     MintResult::Minted(tx) => println!("Submitted mint: {tx}"),
+    ///     MintResult::AlreadyRelayed => println!("Destination confirmed receipt"),
     /// }
     /// ```
     pub async fn mint_if_needed(
@@ -1471,8 +1471,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         attestation: AttestationBytes,
         from: Address,
     ) -> Result<MintResult> {
-        // Conservative approach: always check first to avoid wasted gas
-        if self.is_message_received(&message_bytes).await? {
+        let nonce = attested_nonce(&message_bytes)?;
+        if self.is_nonce_used(nonce).await? {
             info!(version = "v2", event = "mint_skipped_already_relayed");
             return Ok(MintResult::AlreadyRelayed);
         }
@@ -1488,9 +1488,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                 Ok(MintResult::Minted(tx_hash))
             }
             Err(e) => {
-                // Race condition: relayer may have completed between our check and mint
-                // Use typed error detection instead of string matching
-                if e.is_already_relayed() {
+                // The error may refer to the sender's account nonce. Only a
+                // positive CCTP receipt can supersede the submission error.
+                if e.is_already_relayed() && matches!(self.is_nonce_used(nonce).await, Ok(true)) {
                     info!(
                         original_error = %e,
                         version = "v2",
@@ -3277,7 +3277,7 @@ mod tests {
         use super::*;
         use crate::contracts::v2::MessageTransmitterV2;
         use alloy_json_rpc::{
-            ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload,
+            ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload, RpcError,
         };
         use alloy_provider::ProviderBuilder;
         use alloy_rpc_client::RpcClient;
@@ -3298,6 +3298,10 @@ mod tests {
             AlreadyReceived,
             MintSucceeds,
             RelayerWinsRace,
+            SenderNonceUsed,
+            MisleadingRpcData,
+            MisleadingLocalError,
+            RecheckFails,
             MintFails,
         }
 
@@ -3337,10 +3341,12 @@ mod tests {
                     };
                     let id = req.id().clone();
                     let method = req.method().to_string();
-                    methods
-                        .lock()
-                        .expect("captured-method mutex")
-                        .push(method.clone());
+                    let after_send = {
+                        let mut methods = methods.lock().expect("captured-method mutex");
+                        let sent = methods.last().is_some_and(|m| m == "eth_sendTransaction");
+                        methods.push(method.clone());
+                        sent
+                    };
 
                     let payload = match method.as_str() {
                         "eth_call" => {
@@ -3352,7 +3358,12 @@ mod tests {
                             );
                             let expected = MessageTransmitterV2::usedNoncesCall(NONCE);
                             assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
-                            let value = if matches!(scenario, Scenario::AlreadyReceived) {
+                            if after_send && matches!(scenario, Scenario::RecheckFails) {
+                                return Err(RpcError::local_usage_str("receipt check failed"));
+                            }
+                            let value = if matches!(scenario, Scenario::AlreadyReceived)
+                                || (after_send && matches!(scenario, Scenario::RelayerWinsRace))
+                            {
                                 "0x0000000000000000000000000000000000000000000000000000000000000001"
                             } else {
                                 "0x0000000000000000000000000000000000000000000000000000000000000000"
@@ -3376,6 +3387,24 @@ mod tests {
                                 message: "execution reverted: nonce already used".into(),
                                 data: None,
                             }),
+                            Scenario::SenderNonceUsed | Scenario::RecheckFails => {
+                                ResponsePayload::Failure(ErrorPayload {
+                                    code: -32000,
+                                    message: "sender account nonce already used".into(),
+                                    data: None,
+                                })
+                            }
+                            Scenario::MisleadingRpcData => ResponsePayload::Failure(ErrorPayload {
+                                code: -32001,
+                                message: "transaction rejected".into(),
+                                data: Some(
+                                    serde_json::value::to_raw_value("request already processed")
+                                        .unwrap(),
+                                ),
+                            }),
+                            Scenario::MisleadingLocalError => {
+                                return Err(RpcError::local_usage_str("request already processed"));
+                            }
                             Scenario::MintFails => ResponsePayload::Failure(ErrorPayload {
                                 code: 3,
                                 message: "execution reverted: invalid attestation".into(),
@@ -3401,14 +3430,17 @@ mod tests {
         ) {
             let transport = LifecycleTransport::new(scenario);
             let methods = transport.methods.clone();
-            let provider = ProviderBuilder::new()
+            let destination = ProviderBuilder::new()
                 .disable_recommended_fillers()
                 .connect_client(RpcClient::new(transport, true));
+            let source = ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .connect_mocked_client(Default::default());
             let bridge = CctpV2::builder()
                 .source_chain(NamedChain::Mainnet)
                 .destination_chain(NamedChain::Linea)
-                .source_provider(provider.clone())
-                .destination_provider(provider)
+                .source_provider(source)
+                .destination_provider(destination)
                 .recipient(Address::ZERO)
                 .build();
             (bridge, methods)
@@ -3513,7 +3545,40 @@ mod tests {
         async fn relayer_race_converges_to_already_relayed() {
             let (result, methods) = run(Scenario::RelayerWinsRace).await;
             assert_eq!(result.unwrap(), MintResult::AlreadyRelayed);
-            assert_eq!(methods, ["eth_call", "eth_sendTransaction"]);
+            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
+        }
+
+        #[rstest]
+        #[case::still_unused(Scenario::SenderNonceUsed)]
+        #[case::recheck_failed(Scenario::RecheckFails)]
+        #[tokio::test]
+        async fn sender_nonce_error_does_not_confirm_receipt(#[case] scenario: Scenario) {
+            let (result, methods) = run(scenario).await;
+            let err = result.expect_err("the CCTP nonce was never observed as used");
+            assert!(matches!(err, CctpError::Rpc(RpcError::ErrorResp(payload))
+                if payload.code == -32000 && payload.message == "sender account nonce already used"));
+            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
+        }
+
+        #[tokio::test]
+        async fn misleading_rpc_data_preserves_the_send_error() {
+            let (result, methods) = run(Scenario::MisleadingRpcData).await;
+            let err = result.expect_err("RPC error data cannot establish receipt");
+            assert!(matches!(err, CctpError::Rpc(RpcError::ErrorResp(payload))
+                if payload.code == -32001 && payload.message == "transaction rejected"
+                    && payload.data.as_ref().unwrap().get() == r#""request already processed""#));
+            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
+        }
+
+        #[tokio::test]
+        async fn misleading_local_error_preserves_the_send_error() {
+            let (result, methods) = run(Scenario::MisleadingLocalError).await;
+            let err = result.expect_err("a local error cannot establish receipt");
+            assert!(
+                matches!(err, CctpError::Rpc(RpcError::LocalUsageError(source))
+                if source.to_string() == "request already processed")
+            );
+            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
         }
 
         #[tokio::test]

@@ -165,6 +165,13 @@ The lifecycle slice uses a staged combination:
    Deterministic HTTP and RPC tests exercise the real `get_attestation`,
    `is_message_received`, and `mint_if_needed` paths.
 
+The Lean event `relayerWonRace` assumes a confirmed destination receipt.
+In Rust, a possible race reported by `CctpError::is_already_relayed` triggers
+one more `usedNonces` read in `mint_if_needed`. Only a positive result for
+the same attested nonce maps to `relayerWonRace`. An unused nonce or a failed
+read maps to `mintFailed` and preserves the submission error. The RPC tests
+check this mapping. Lean takes those observations as inputs.
+
 TLA+ or Alloy would add another model translation without expanding the useful
 state space for this finite decision system, so they are not used in this
 slice. Iris currently exposes `failed` without a machine-readable reason that
