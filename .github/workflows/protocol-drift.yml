@@ -15,9 +15,61 @@ jobs:
     name: Circle Protocol Drift
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      failure: ${{ steps.check.outputs.failure }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Check Circle CCTP protocol drift
-        run: python3 scripts/check_cctp_protocol_drift.py
+        id: check
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/drift.log"
+          tables="$RUNNER_TEMP/tables.json"
+          status=0
+          python3 scripts/check_cctp_protocol_drift.py --dump-current "$tables" > "$log" 2>&1 || status=$?
+          cat "$log"
+          if (( status != 0 )); then
+            kind=check
+            if (( status == 75 )); then
+              kind=fetch
+            elif grep -q '^parse failure:' "$log"; then
+              kind=parse
+            elif grep -q '^CCTP protocol drift detected' "$log"; then
+              kind=drift
+            fi
+            # Different address changes can produce the same summary. Include
+            # the parsed data, but only send a fingerprint to the writer.
+            touch "$tables"
+            digest=$(cat "$log" "$tables" | sha256sum | cut -d' ' -f1)
+            echo "failure=$kind-$digest" >> "$GITHUB_OUTPUT"
+            exit "$status"
+          fi
+
+  incident:
+    name: Track scheduled protocol drift
+    needs: protocol-drift
+    if: >-
+      !cancelled() && github.event_name == 'schedule' &&
+      (needs.protocol-drift.result == 'failure' || needs.protocol-drift.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency: cctp-protocol-drift-incident
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Open, update or close the incident
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_RESULT: ${{ needs.protocol-drift.result }}
+          FAILURE: ${{ needs.protocol-drift.outputs.failure }}
+        run: python3 scripts/protocol_drift_incident.py

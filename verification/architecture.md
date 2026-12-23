@@ -141,7 +141,7 @@ Failure modes:
 | `CctpTransferAsset` and asset-aware bridge helpers | `rust_resource` | implement bridge asset policy and token-address lookup; trust Circle token address tables and asset rollout docs | Rust-tested for USDC/EURC/USYC boundaries; non-USDC Iris fee endpoint drift tracked by #53. |
 | `CctpV2Bridge` attestation/mint lifecycle | `rust_resource` | implements burn/Iris/receive behavior; mirrored by `Lifecycle.lean`; deterministic HTTP/RPC tests observe the production boundary | Decision safety is modeled and correspondence-tested; external liveness, Iris authenticity, RPC truth, contract execution, and mint confirmation remain trusted. |
 | `verification/CctpSpec/Lifecycle.lean` | `lean_resource` | models placeholder event, canonical attestation selection, destination receipt, mint submission, and relayer-race transitions | Proves mint authorization and terminal-state safety; generates exhaustive state/event and bounded-exhaustive Iris-selection vectors. |
-| Live protocol drift check | `policy_resource` | observes Circle authority and detects domain, token, capability, CCTP contract-address, USDC-address, and EURC-address drift | Implemented as scheduled/manual CI with an explicitly refreshed checked-in snapshot; ordinary PR CI remains offline. |
+| Live protocol drift check | `policy_resource` | observes Circle domains, tokens, capabilities, non-USDC deployments, CCTP contract addresses, and USDC/EURC identifiers | Scheduled failures open an issue, changed failures add a comment, and scheduled recovery closes it. Manual runs are read-only. Maintainers review snapshot refreshes. Ordinary PR CI remains offline. |
 
 ## Claim ledger
 
