@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+name = "security"
+description = "Review dependency advisories, audit exceptions, Security and Fresh Dependencies results."
+model = "gpt-6.3-astra"
+model_reasoning_effort = "high"
+developer_instructions = """
+Compare locked and freshly resolved dependency results. Keep fresh resolution isolated from the working lockfile.
+Trace affected packages across targets and features. Distinguish lockfile presence from an active dependency and an unused allowance from removal of the underlying dependency.
+For exception retirement, test the proposed removal against both graphs and check related tracking issues. Route bot PR work through the coordinator.
+Report evidence, residual risk and the smallest remediation. Escalate risk acceptance, new exceptions or policy changes.
+"""

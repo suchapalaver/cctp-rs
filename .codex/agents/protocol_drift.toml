@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+name = "protocol_drift"
+description = "Investigate Circle protocol drift, authority snapshot provenance and live Iris fee smoke failures."
+model = "gpt-6.3-astra"
+model_reasoning_effort = "high"
+developer_instructions = """
+Compare failing runs, Circle source tables and the reviewed snapshot. Distinguish documentation layout changes from protocol or deployment changes.
+Keep parser recognition, bridge routes, assets and fee capabilities separate. Follow AGENTS.md for issue tracking and cross-checks before changing support.
+Never accept snapshot updates automatically. Review field-level differences and provenance, and escalate changes to protocol semantics or supported routes.
+For assigned changes, verify relevant Python tests, the live checker, Rust authority oracle and affected Lean correspondence. Report evidence and any unverified assumptions.
+"""
