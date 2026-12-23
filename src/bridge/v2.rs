@@ -3283,6 +3283,7 @@ mod tests {
         use alloy_rpc_client::RpcClient;
         use alloy_rpc_types::TransactionRequest;
         use alloy_sol_types::SolCall;
+        use serde_json::value::to_raw_value;
         use std::sync::{Arc, Mutex};
         use std::task::{Context, Poll};
         use tower::Service;
@@ -3340,15 +3341,15 @@ mod tests {
                         panic!("lifecycle methods do not issue batch requests");
                     };
                     let id = req.id().clone();
-                    let method = req.method().to_string();
+                    let method = req.method();
                     let after_send = {
                         let mut methods = methods.lock().expect("captured-method mutex");
                         let sent = methods.last().is_some_and(|m| m == "eth_sendTransaction");
-                        methods.push(method.clone());
+                        methods.push(method.to_owned());
                         sent
                     };
 
-                    let payload = match method.as_str() {
+                    let payload = match method {
                         "eth_call" => {
                             let (tx, _): (TransactionRequest, serde::de::IgnoredAny) =
                                 serde_json::from_str(req.params().unwrap().get()).unwrap();
@@ -3358,30 +3359,20 @@ mod tests {
                             );
                             let expected = MessageTransmitterV2::usedNoncesCall(NONCE);
                             assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
-                            if after_send && matches!(scenario, Scenario::RecheckFails) {
-                                return Err(RpcError::local_usage_str("receipt check failed"));
-                            }
-                            let value = if matches!(scenario, Scenario::AlreadyReceived)
-                                || (after_send && matches!(scenario, Scenario::RelayerWinsRace))
-                            {
-                                "0x0000000000000000000000000000000000000000000000000000000000000001"
-                            } else {
-                                "0x0000000000000000000000000000000000000000000000000000000000000000"
+                            let value = match (scenario, after_send) {
+                                (Scenario::RecheckFails, true) => {
+                                    return Err(RpcError::local_usage_str("receipt check failed"));
+                                }
+                                (Scenario::AlreadyReceived, _) | (Scenario::RelayerWinsRace, true) =>
+                                    "0x0000000000000000000000000000000000000000000000000000000000000001",
+                                _ => "0x0000000000000000000000000000000000000000000000000000000000000000",
                             };
-                            let raw =
-                                serde_json::value::RawValue::from_string(format!("\"{value}\""))
-                                    .expect("static nonce-status JSON parses");
-                            ResponsePayload::Success(raw)
+                            ResponsePayload::Success(to_raw_value(value).unwrap())
                         }
                         "eth_sendTransaction" => match scenario {
-                            Scenario::MintSucceeds => {
-                                let raw = serde_json::value::RawValue::from_string(
-                                    "\"0x0101010101010101010101010101010101010101010101010101010101010101\""
-                                        .to_string(),
-                                )
-                                .expect("static transaction hash JSON parses");
-                                ResponsePayload::Success(raw)
-                            }
+                            Scenario::MintSucceeds => ResponsePayload::Success(
+                                to_raw_value(&TxHash::repeat_byte(0x01)).unwrap(),
+                            ),
                             Scenario::RelayerWinsRace => ResponsePayload::Failure(ErrorPayload {
                                 code: 3,
                                 message: "execution reverted: nonce already used".into(),
@@ -3397,10 +3388,7 @@ mod tests {
                             Scenario::MisleadingRpcData => ResponsePayload::Failure(ErrorPayload {
                                 code: -32001,
                                 message: "transaction rejected".into(),
-                                data: Some(
-                                    serde_json::value::to_raw_value("request already processed")
-                                        .unwrap(),
-                                ),
+                                data: Some(to_raw_value("request already processed").unwrap()),
                             }),
                             Scenario::MisleadingLocalError => {
                                 return Err(RpcError::local_usage_str("request already processed"));
@@ -3457,6 +3445,12 @@ mod tests {
                 .await;
             let methods = methods.lock().expect("captured-method mutex").clone();
             (result, methods)
+        }
+
+        async fn run_with_recheck(scenario: Scenario) -> Result<MintResult> {
+            let (result, methods) = run(scenario).await;
+            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
+            result
         }
 
         #[tokio::test]
@@ -3543,9 +3537,8 @@ mod tests {
 
         #[tokio::test]
         async fn relayer_race_converges_to_already_relayed() {
-            let (result, methods) = run(Scenario::RelayerWinsRace).await;
+            let result = run_with_recheck(Scenario::RelayerWinsRace).await;
             assert_eq!(result.unwrap(), MintResult::AlreadyRelayed);
-            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
         }
 
         #[rstest]
@@ -3553,32 +3546,29 @@ mod tests {
         #[case::recheck_failed(Scenario::RecheckFails)]
         #[tokio::test]
         async fn sender_nonce_error_does_not_confirm_receipt(#[case] scenario: Scenario) {
-            let (result, methods) = run(scenario).await;
+            let result = run_with_recheck(scenario).await;
             let err = result.expect_err("the CCTP nonce was never observed as used");
             assert!(matches!(err, CctpError::Rpc(RpcError::ErrorResp(payload))
                 if payload.code == -32000 && payload.message == "sender account nonce already used"));
-            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
         }
 
         #[tokio::test]
         async fn misleading_rpc_data_preserves_the_send_error() {
-            let (result, methods) = run(Scenario::MisleadingRpcData).await;
+            let result = run_with_recheck(Scenario::MisleadingRpcData).await;
             let err = result.expect_err("RPC error data cannot establish receipt");
             assert!(matches!(err, CctpError::Rpc(RpcError::ErrorResp(payload))
                 if payload.code == -32001 && payload.message == "transaction rejected"
                     && payload.data.as_ref().unwrap().get() == r#""request already processed""#));
-            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
         }
 
         #[tokio::test]
         async fn misleading_local_error_preserves_the_send_error() {
-            let (result, methods) = run(Scenario::MisleadingLocalError).await;
+            let result = run_with_recheck(Scenario::MisleadingLocalError).await;
             let err = result.expect_err("a local error cannot establish receipt");
             assert!(
                 matches!(err, CctpError::Rpc(RpcError::LocalUsageError(source))
                 if source.to_string() == "request already processed")
             );
-            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
         }
 
         #[tokio::test]
