@@ -245,6 +245,10 @@ pub enum CctpError {
     #[error("CCTP v2 message has a placeholder nonce, use the attested message from Iris")]
     PlaceholderNonce,
 
+    /// The destination transmitter returned a value outside the V2 nonce status domain.
+    #[error("unexpected CCTP v2 usedNonces status {status}, expected 0 or 1")]
+    UnexpectedNonceStatus { status: U256 },
+
     /// The source-chain RPC returned no receipt for the given transaction
     /// hash. The transaction may not have been mined yet, may have been
     /// dropped, or the queried node may not have indexed it.
