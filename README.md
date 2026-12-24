@@ -418,11 +418,15 @@ canonical `*_bytes` fields always carry the 32-byte wire value, while EVM
 address fields such as `sender`, `mint_recipient`, and `message_sender` are
 optional and omitted for non-EVM domains.
 
-Transfer kind is derived from the header's requested finality threshold, not
-from the burn body's `max_fee`: Fast Transfer may use a zero fee cap, while a
-fee-switch Standard Transfer may use a nonzero cap. Use
-`ParsedV2Message::is_fast_transfer()` for a full parsed message and
-`BurnMessageV2::has_nonzero_max_fee()` only when inspecting fee presence; use
+[`is_fast_transfer()` follows Circle's finality rules](https://developers.circle.com/cctp/references/technical-guide#finality-thresholds).
+A requested minimum of 1000 or less is Fast, and a higher minimum is
+Standard. A request for 1 is still Fast when executed at 2000. The parser
+preserves the raw minimum. `requested_finality()` returns an enum only for
+exactly 1000 and 2000, so it returns `None` for 1.
+
+Use `ParsedV2Message::is_fast_transfer()` for the transfer kind. A Fast
+Transfer can have a zero fee cap and a Standard Transfer can have a nonzero
+cap. Use `BurnMessageV2::has_nonzero_max_fee()` to inspect the cap and
 `BurnMessageV2::new_with_max_fee()` to construct a fee-capped body. The legacy
 body-only `BurnMessageV2::is_fast_transfer()` and `new_with_fast_transfer()`
 APIs remain available as source-compatible aliases, but their body-only
