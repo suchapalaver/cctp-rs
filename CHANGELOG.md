@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- V2 receipt checks accept only one ABI word containing 0 or 1. Other
+  numeric statuses return `CctpError::UnexpectedNonceStatus` on bridge reads,
+  polling and mint preflight. An invalid recheck preserves the original
+  submission error ([#197](https://github.com/suchapalaver/cctp-rs/issues/197)).
 - V1 and V2 `get_message_sent_event` now check the source transmitter address
   before decoding logs. A different contract emitting the same event can no
   longer supply the returned message and hash ([#199](https://github.com/suchapalaver/cctp-rs/issues/199)).

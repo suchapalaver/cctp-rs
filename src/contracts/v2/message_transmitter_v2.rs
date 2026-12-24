@@ -9,7 +9,7 @@
 //! and reception with finality-aware processing.
 
 use alloy_network::Ethereum;
-use alloy_primitives::{Address, Bytes};
+use alloy_primitives::{Address, Bytes, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types::TransactionRequest;
 use alloy_sol_types::sol;
@@ -17,6 +17,22 @@ use tracing::{debug, info};
 
 use crate::protocol::DomainId;
 use MessageTransmitterV2::MessageTransmitterV2Instance;
+
+// Keep the public contract wrapper's Alloy error type while allowing the
+// bridge to distinguish an unexpected uint256 from a malformed ABI response.
+pub(crate) enum NonceReadError {
+    Contract(alloy_contract::Error),
+    UnexpectedStatus(U256),
+}
+
+impl From<NonceReadError> for crate::CctpError {
+    fn from(error: NonceReadError) -> Self {
+        match error {
+            NonceReadError::Contract(error) => Self::Contract(error),
+            NonceReadError::UnexpectedStatus(status) => Self::UnexpectedNonceStatus { status },
+        }
+    }
+}
 
 /// The CCTP v2 Message Transmitter contract wrapper
 ///
@@ -125,21 +141,48 @@ impl<P: Provider<Ethereum>> MessageTransmitterV2Contract<P> {
     /// to `usedNonces`. A message hash is a different key. The transmitter
     /// reserves zero as used, so callers must exclude event placeholders.
     /// [`crate::CctpV2Bridge::is_message_received`] validates the full message.
+    ///
+    /// Only one ABI word encoding 0 (unused) or 1 (used) is valid. An unexpected
+    /// numeric status returns [`alloy_contract::Error::AbiError`].
     pub async fn is_message_received(
         &self,
         nonce: [u8; 32],
     ) -> Result<bool, alloy_contract::Error> {
-        let nonce_status = self.instance.usedNonces(nonce.into()).call().await?;
+        self.read_nonce(nonce).await.map_err(|error| match error {
+            NonceReadError::Contract(error) => error,
+            NonceReadError::UnexpectedStatus(status) => alloy_sol_types::Error::type_check_fail(
+                &status.to_be_bytes::<32>(),
+                "usedNonces status (0 or 1)",
+            )
+            .into(),
+        })
+    }
+
+    pub(crate) async fn read_nonce(&self, nonce: [u8; 32]) -> Result<bool, NonceReadError> {
+        let call = self.instance.usedNonces(nonce.into());
+        let data = call.call_raw().await.map_err(NonceReadError::Contract)?;
+        // Alloy decodes a valid prefix. Reject trailing bytes and keep its
+        // original errors for empty and truncated responses.
+        if data.len() > 32 {
+            return Err(NonceReadError::Contract(
+                alloy_sol_types::Error::BufferNotEmpty.into(),
+            ));
+        }
+        let nonce_status = call.decode_output(data).map_err(NonceReadError::Contract)?;
+        let is_received = match nonce_status {
+            U256::ZERO => false,
+            U256::ONE => true,
+            other => return Err(NonceReadError::UnexpectedStatus(other)),
+        };
 
         debug!(
             nonce = ?nonce,
             nonce_status = %nonce_status,
-            is_received = !nonce_status.is_zero(),
+            is_received,
             event = "is_message_received_checked"
         );
 
-        // NONCE_USED constant is non-zero, so any non-zero value means received
-        Ok(!nonce_status.is_zero())
+        Ok(is_received)
     }
 
     /// Returns the contract address
@@ -155,3 +198,56 @@ sol!(
     MessageTransmitterV2,
     "abis/v2/message_transmitter_v2.json"
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_provider::ProviderBuilder;
+    use alloy_transport::mock::Asserter;
+    use rstest::rstest;
+
+    async fn read(reply: Vec<u8>) -> Result<bool, alloy_contract::Error> {
+        let rpc = Asserter::new();
+        rpc.push_success(&Bytes::from(reply));
+        let provider = ProviderBuilder::new().connect_mocked_client(rpc);
+        MessageTransmitterV2Contract::new(Address::ZERO, provider)
+            .is_message_received([1; 32])
+            .await
+    }
+
+    #[rstest]
+    #[case::unused(U256::ZERO, Some(false))]
+    #[case::used(U256::ONE, Some(true))]
+    #[case::unexpected(U256::from(2), None)]
+    #[case::max(U256::MAX, None)]
+    #[tokio::test]
+    async fn only_zero_and_one_are_nonce_statuses(
+        #[case] status: U256,
+        #[case] expected: Option<bool>,
+    ) {
+        let result = read(status.to_be_bytes::<32>().to_vec()).await;
+        match expected {
+            Some(used) => assert_eq!(result.unwrap(), used),
+            None => assert!(matches!(result, Err(alloy_contract::Error::AbiError(_)))),
+        }
+    }
+
+    #[tokio::test]
+    async fn nonce_status_requires_one_complete_word() {
+        let used = U256::ONE.to_be_bytes::<32>();
+        assert!(matches!(
+            read(vec![]).await,
+            Err(alloy_contract::Error::ZeroData(..))
+        ));
+        for reply in [
+            used[1..].to_vec(),
+            [used.as_slice(), &[0]].concat(),
+            [used; 2].concat(),
+        ] {
+            assert!(matches!(
+                read(reply).await,
+                Err(alloy_contract::Error::AbiError(_))
+            ));
+        }
+    }
+}

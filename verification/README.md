@@ -167,10 +167,11 @@ The lifecycle slice uses a staged combination:
 
 The Lean event `relayerWonRace` assumes a confirmed destination receipt.
 In Rust, a possible race reported by `CctpError::is_already_relayed` triggers
-one more `usedNonces` read in `mint_if_needed`. Only a positive result for
-the same attested nonce maps to `relayerWonRace`. An unused nonce, a failed
-read or a 30-second recheck timeout maps to `mintFailed` and preserves the
-submission error. The RPC tests check this mapping and decode the submitted
+one more `usedNonces` read in `mint_if_needed`. Only a single ABI word
+encoding 1 for the same attested nonce maps to `relayerWonRace`. An unused
+nonce (0), an invalid response, a failed read or a 30-second recheck timeout
+maps to `mintFailed` and preserves the submission error. The RPC tests check
+this mapping and decode the submitted
 `receiveMessage` call to verify the message and attestation. Lean takes the
 observations as inputs.
 
@@ -283,6 +284,7 @@ the existing unit suite):
 | Alloy's `NamedChain` variants, equality, and `is_testnet()` classification are correct | Lean pins this crate's expected classification; correspondence tests detect drift but do not verify Alloy. |
 | Circle Iris authentically returns the canonical message; the on-chain `MessageSent` event has a zeroed nonce | The model prevents the placeholder-event state from authorizing mint and tests selection of Iris data, but cannot verify Circle's signature service or the source RPC. |
 | Iris `failed` means expired vs another terminal cause | Iris does not expose a machine-readable reason in the response modeled by this crate. Lean represents expiry explicitly; Rust correspondence maps only the observable `failed` category. |
+| Destination RPC reports the true nonce status | Rust checks the length and value of the response. A well-formed 0 or 1 can still misrepresent the current contract state. |
 | Finality timing, fee quotes, relayer behavior, RPC providers | Out of scope for these slices. |
 | Circle's published tables and the reviewed SDK-policy mapping are correct | The independent oracle makes this assumption explicit and detects repository drift from the captured authority; it cannot establish that the authority or its human interpretation matches deployed reality. |
 

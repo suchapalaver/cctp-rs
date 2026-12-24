@@ -688,6 +688,10 @@ Pass the canonical burn message returned by `get_attestation` to all three
 patterns below. The bridge checks the attested nonce in the destination
 contract's `usedNonces` mapping. The source `MessageSent` event still contains
 a zero nonce, which the bridge rejects before making an RPC request.
+The destination must return one ABI word containing `0` (unused) or `1`
+(used). Other values stop receipt checks, polling and mint preflight with
+`CctpError::UnexpectedNonceStatus`. If a recheck after a failed submission
+returns an invalid response, `mint_if_needed` preserves the submission error.
 
 #### Option A: Wait for Completion (Recommended)
 

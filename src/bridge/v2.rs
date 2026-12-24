@@ -1242,6 +1242,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// Queries the destination transmitter's `usedNonces` mapping with the
     /// attested header nonce. Malformed burn messages and zero-nonce event
     /// placeholders fail before any RPC request.
+    /// A status other than 0 or 1 returns [`CctpError::UnexpectedNonceStatus`].
     ///
     /// # Arguments
     ///
@@ -1281,9 +1282,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             event = "checking_message_received_status"
         );
 
-        Ok(message_transmitter
-            .is_message_received(nonce.into())
-            .await?)
+        Ok(message_transmitter.read_nonce(nonce.into()).await?)
     }
 
     /// Wait until a message has been received on the destination chain
@@ -1302,6 +1301,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// # Returns
     ///
     /// * `Ok(())` when the message has been received
+    /// * [`CctpError::UnexpectedNonceStatus`] immediately for an unexpected nonce status
     /// * `Err(CctpError::ReceiveTimeout)` if max attempts exceeded.
     ///   This is distinct from [`CctpError::AttestationTimeout`] — by
     ///   the time this method runs, attestation has already succeeded;
@@ -1407,9 +1407,11 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
 
     /// Submit a mint only if the destination transmitter reports the attested nonce as unused.
     ///
+    /// An unexpected nonce status at preflight stops submission with
+    /// [`CctpError::UnexpectedNonceStatus`].
     /// If submission fails with a [possible relay error](CctpError::is_already_relayed),
     /// this checks the same nonce once more, with a 30-second timeout on that
-    /// read. An unused nonce, failed read or timeout returns the original
+    /// read. An unused nonce, unexpected status, failed read or timeout returns the original
     /// submission error. The mint is never resubmitted.
     ///
     /// # Arguments
@@ -3275,6 +3277,8 @@ mod tests {
         #[derive(Clone, Copy)]
         enum Scenario {
             AlreadyReceived,
+            InvalidPreflight(U256),
+            InvalidRecheck(U256),
             MintSucceeds,
             RelayerWinsRace,
             SenderNonceUsed,
@@ -3354,15 +3358,21 @@ mod tests {
                             let expected = MessageTransmitterV2::usedNoncesCall(NONCE);
                             assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
                             let value = match (scenario, after_send) {
-                                (Scenario::RecheckStalls, true) => return std::future::pending().await,
+                                (Scenario::RecheckStalls, true) => {
+                                    return std::future::pending().await
+                                }
                                 (Scenario::RecheckFails, true) => {
                                     return Err(RpcError::local_usage_str("receipt check failed"));
                                 }
-                                (Scenario::AlreadyReceived, _) | (Scenario::RelayerWinsRace, true) =>
-                                    "0x0000000000000000000000000000000000000000000000000000000000000001",
-                                _ => "0x0000000000000000000000000000000000000000000000000000000000000000",
+                                (Scenario::InvalidPreflight(status), false)
+                                | (Scenario::InvalidRecheck(status), true) => status,
+                                (Scenario::AlreadyReceived, _)
+                                | (Scenario::RelayerWinsRace, true) => U256::ONE,
+                                _ => U256::ZERO,
                             };
-                            ResponsePayload::Success(to_raw_value(value).unwrap())
+                            ResponsePayload::Success(
+                                to_raw_value(&FixedBytes::<32>::from(value)).unwrap(),
+                            )
                         }
                         "eth_sendTransaction" => match scenario {
                             Scenario::MintSucceeds => ResponsePayload::Success(
@@ -3374,6 +3384,7 @@ mod tests {
                                 data: None,
                             }),
                             Scenario::SenderNonceUsed
+                            | Scenario::InvalidRecheck(_)
                             | Scenario::RecheckFails
                             | Scenario::RecheckStalls => ResponsePayload::Failure(ErrorPayload {
                                 code: -32000,
@@ -3393,8 +3404,8 @@ mod tests {
                                 message: "execution reverted: invalid attestation".into(),
                                 data: None,
                             }),
-                            Scenario::AlreadyReceived => {
-                                panic!("an already-received message must not submit a mint")
+                            Scenario::AlreadyReceived | Scenario::InvalidPreflight(_) => {
+                                panic!("only an unused nonce permits a mint")
                             }
                         },
                         other => panic!("unexpected lifecycle RPC method: {other}"),
@@ -3477,6 +3488,31 @@ mod tests {
             assert_eq!(*methods.lock().unwrap(), ["eth_call"; 3]);
         }
 
+        #[rstest]
+        #[case::unexpected(U256::from(2))]
+        #[case::max(U256::MAX)]
+        #[tokio::test(start_paused = true)]
+        async fn unexpected_status_stops_reads_polling_and_mint(#[case] status: U256) {
+            let scenario = Scenario::InvalidPreflight(status);
+            let (bridge, methods) = bridge(scenario);
+            let direct = bridge.is_message_received(&ATTESTED_MESSAGE).await;
+            assert_eq!(*methods.lock().unwrap(), ["eth_call"]);
+            let poll = bridge
+                .wait_for_receive(
+                    &ATTESTED_MESSAGE,
+                    Some(PollingConfig::try_new(3, 1).unwrap()),
+                )
+                .await;
+            assert_eq!(*methods.lock().unwrap(), ["eth_call"; 2]);
+            let (mint, methods) = run(scenario).await;
+            assert_eq!(methods, ["eth_call"]);
+            for error in [direct.unwrap_err(), poll.unwrap_err(), mint.unwrap_err()] {
+                assert!(
+                    matches!(error, CctpError::UnexpectedNonceStatus { status: actual } if actual == status)
+                );
+            }
+        }
+
         #[tokio::test]
         async fn truncated_burn_body_fails_before_rpc_even_with_a_valid_nonce() {
             let (bridge, methods) = bridge(Scenario::MintSucceeds);
@@ -3541,6 +3577,8 @@ mod tests {
 
         #[rstest]
         #[case::still_unused(Scenario::SenderNonceUsed)]
+        #[case::unexpected(Scenario::InvalidRecheck(U256::from(2)))]
+        #[case::max(Scenario::InvalidRecheck(U256::MAX))]
         #[case::recheck_failed(Scenario::RecheckFails)]
         #[case::recheck_stalled(Scenario::RecheckStalls)]
         #[tokio::test(start_paused = true)]
