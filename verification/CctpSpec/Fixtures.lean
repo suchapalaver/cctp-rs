@@ -181,7 +181,7 @@ def acceptVectors : Except String (List AcceptVector) := do
       else
         throw "real Circle message did not re-encode to its raw bytes"
     | none => throw "real Circle message failed to decode in the Lean model"
-  pure [
+  pure <| [
     realCircle,
     ⟨"fast_with_hook_ethereum_to_linea",
       "Fast finality requested and executed, destination caller set, fee fields populated, hook data present.",
@@ -205,7 +205,7 @@ def acceptVectors : Except String (List AcceptVector) := do
       "Non-EVM source domain newly covered by the domain table: raw token and sender words, EVM destination recipient.",
       stellarSourceMessage⟩,
     ⟨"max_values_numeric_fields",
-      "Maximum uint256 amounts and fees, supported header/body versions, finality values matching no known mode.",
+      "Maximum uint256 amounts and fees. The zero minimum requests Fast despite having no exact threshold enum.",
       maxValuesMessage⟩,
     ⟨"minimal_all_zero",
       "Exactly 376 bytes: zero addresses, zero amount, no hook data.",
@@ -213,7 +213,12 @@ def acceptVectors : Except String (List AcceptVector) := do
     ⟨"mixed_boundary_words",
       "Nonce and destination caller zero in all bytes except the last: neither a placeholder nonce nor permissionless, pinning the all-bytes zero check.",
       mixedBoundaryWordsMessage⟩
-  ]
+  ] ++ [1, 999, 1001, 4294967295].map fun minimum =>
+    ⟨s!"requested_minimum_{minimum}",
+      "Raw requested minimum with a fee cap and hook. Only the minimum determines transfer kind.",
+      { fastWithHookMessage with header := { fastWithHookMessage.header with
+          minFinalityThreshold := minimum
+          finalityThresholdExecuted := if minimum == 1 then 1000 else 2000 } }⟩
 
 def rejectVectors : List RejectVector :=
   let minimal := minimalMessage.encode

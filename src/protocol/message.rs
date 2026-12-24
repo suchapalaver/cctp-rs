@@ -143,7 +143,7 @@ pub struct MessageHeader {
     recipient: FixedBytes<32>,
     /// Address authorized to call receiveMessage on destination (0 = anyone)
     destination_caller: FixedBytes<32>,
-    /// Minimum finality threshold required (1000 = Fast, 2000 = Standard)
+    /// Raw requested minimum (up to 1000 = Fast, above 1000 = Standard)
     min_finality_threshold: u32,
     /// Actual finality threshold when message was attested
     finality_threshold_executed: u32,
@@ -353,7 +353,8 @@ impl MessageHeader {
             .all(|byte| *byte == 0)
     }
 
-    /// Returns the requested finality threshold when it matches a known CCTP mode.
+    /// Returns the exact threshold enum for 1000 or 2000. Use
+    /// [`Self::is_fast_transfer`] to classify other requested minimums.
     #[must_use]
     pub fn requested_finality(&self) -> Option<FinalityThreshold> {
         FinalityThreshold::from_u32(self.min_finality_threshold)
@@ -361,12 +362,12 @@ impl MessageHeader {
 
     /// Returns true when the message requests Fast Transfer finality.
     ///
-    /// The header's requested finality is authoritative for transfer kind.
-    /// A nonzero burn-body `maxFee` is not sufficient evidence because
-    /// Standard Transfer fee-switch messages may also carry a fee cap.
+    /// [Circle's finality rules](https://developers.circle.com/cctp/references/technical-guide#finality-thresholds)
+    /// classify requested minimums up to and including 1000 as Fast, even
+    /// when execution reaches stronger finality. Fees and hooks are independent.
     #[must_use]
     pub fn is_fast_transfer(&self) -> bool {
-        matches!(self.requested_finality(), Some(FinalityThreshold::Fast))
+        self.min_finality_threshold <= FinalityThreshold::Fast.as_u32()
     }
 
     /// Returns the finality threshold that Circle actually used for the attestation.
@@ -950,7 +951,8 @@ impl ParsedV2MessageSummary {
         self.message.header.is_permissionless()
     }
 
-    /// Returns the requested finality when it is a known CCTP threshold.
+    /// Returns the exact threshold enum for 1000 or 2000. A lower requested
+    /// minimum returns `None` while [`Self::is_fast_transfer`] returns `true`.
     #[must_use]
     pub fn requested_finality(&self) -> Option<FinalityThreshold> {
         self.message.header.requested_finality()
@@ -1049,7 +1051,7 @@ impl ParsedV2MessageSummary {
         self.message.body.has_hooks()
     }
 
-    /// Returns whether the header requests Fast Transfer finality.
+    /// Returns whether the header requests a minimum finality of 1000 or less.
     #[must_use]
     pub fn is_fast_transfer(&self) -> bool {
         self.message.is_fast_transfer()
@@ -1610,6 +1612,50 @@ mod tests {
         assert_eq!(header.sender_address(), None);
         assert_eq!(header.recipient_address(), None);
         assert_eq!(header.destination_caller_address(), None);
+    }
+
+    #[rstest::rstest]
+    #[case(0, None, true)]
+    #[case(1, None, true)]
+    #[case(999, None, true)]
+    #[case(1000, Some(FinalityThreshold::Fast), true)]
+    #[case(1001, None, false)]
+    #[case(2000, Some(FinalityThreshold::Standard), false)]
+    #[case(u32::MAX, None, false)]
+    fn fast_request_uses_the_raw_minimum(
+        #[case] minimum: u32,
+        #[case] exact: Option<FinalityThreshold>,
+        #[case] fast: bool,
+        #[values(FinalityThreshold::Fast, FinalityThreshold::Standard)] executed: FinalityThreshold,
+        #[values(false, true)] hook: bool,
+    ) {
+        // Build the wire fields directly, including the 1/1000 pair from #205.
+        let mut wire = vec![0; MessageHeader::SIZE + BurnMessageV2::MIN_SIZE];
+        wire[0..4].copy_from_slice(&1u32.to_be_bytes());
+        wire[4..8].copy_from_slice(&3u32.to_be_bytes()); // Arbitrum
+        wire[8..12].copy_from_slice(&6u32.to_be_bytes()); // Base
+        wire[140..144].copy_from_slice(&minimum.to_be_bytes());
+        wire[148..152].copy_from_slice(&1u32.to_be_bytes());
+        wire[144..148].copy_from_slice(&executed.as_u32().to_be_bytes());
+        if hook {
+            wire.extend_from_slice(&[0xde, 0xad]);
+        }
+        let summary = ParsedV2MessageSummary::parse(&wire).unwrap();
+        let message = summary.message();
+        let header = message.header();
+        assert_eq!(message.encode().as_ref(), wire);
+        assert_eq!(header.min_finality_threshold(), minimum);
+        assert_eq!(header.requested_finality(), exact);
+        assert_eq!(summary.requested_finality(), exact);
+        assert_eq!(summary.attested_finality(), Some(executed));
+        assert_eq!(summary.has_hooks(), hook);
+        assert_eq!(header.is_fast_transfer(), fast);
+        assert_eq!(message.is_fast_transfer(), fast);
+        assert_eq!(summary.is_fast_transfer(), fast);
+        assert_eq!(
+            serde_json::to_value(&summary).unwrap()["is_fast_transfer"],
+            fast
+        );
     }
 
     #[test]

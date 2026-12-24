@@ -1,4 +1,5 @@
 -- SPDX-FileCopyrightText: 2025 Semiotic AI, Inc.
+-- SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
 --
 -- SPDX-License-Identifier: Apache-2.0
 
@@ -405,20 +406,18 @@ def bodyWordsValid (h : MessageHeader) (b : BurnBody) : Bool :=
 def WellFormed (m : Message) : Prop :=
   m.header.WellFormed ∧ m.body.WellFormed ∧ bodyWordsValid m.header m.body = true
 
-/-- True exactly when the header requests Fast Transfer finality. The body fee
-cap is independent: Fast may use zero and fee-switch Standard may be nonzero.
+/-- Classify the raw requested minimum. Exact enum conversion remains strict.
 Mirrors `ParsedV2Message::is_fast_transfer`. -/
 def isFastTransfer (m : Message) : Bool :=
-  match m.header.requestedFinality with
-  | some .fast => true
-  | _ => false
+  decide (m.header.minFinalityThreshold ≤ FinalityThreshold.fast.toU32)
 
-theorem isFastTransfer_iff_requested_fast (m : Message) :
-    m.isFastTransfer = true ↔ m.header.requestedFinality = some .fast := by
-  cases h : m.header.requestedFinality with
-  | none => simp [isFastTransfer, h]
-  | some threshold =>
-    cases threshold <;> simp [isFastTransfer, h]
+theorem isFastTransfer_iff_min_le_1000 (m : Message) :
+    m.isFastTransfer = true ↔ m.header.minFinalityThreshold ≤ 1000 := by
+  simp [isFastTransfer, FinalityThreshold.toU32_fast]
+
+theorem isFastTransfer_execution_independent (m : Message) (executed : Nat) :
+    ({ m with header := { m.header with finalityThresholdExecuted := executed } } :
+      Message).isFastTransfer = m.isFastTransfer := rfl
 
 /-- Changing any burn-body field, including `maxFee`, cannot change the
 message's transfer kind. -/

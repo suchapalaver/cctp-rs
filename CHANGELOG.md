@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   receive the original submission error.
   This prevents unrelated account nonce errors from being reported as
   `AlreadyRelayed` ([#182](https://github.com/suchapalaver/cctp-rs/issues/182)).
+- V2 headers, parsed messages and JSON summaries now classify all requested
+  minimum finality values up to 1000 as Fast, including 0 and 1. Raw wire
+  values, exact threshold enums and executed finality are unchanged
+  ([#205](https://github.com/suchapalaver/cctp-rs/issues/205)).
 
 ## [9.0.1] - 2026-12-13
 
