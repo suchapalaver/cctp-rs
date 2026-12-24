@@ -3365,12 +3365,11 @@ mod tests {
                             Some(crate::CCTP_V2_MESSAGE_TRANSMITTER_MAINNET.into())
                         );
                         assert_eq!(tx.from, Some(Address::repeat_byte(0xaa)));
-                        let call = MessageTransmitterV2::receiveMessageCall::abi_decode(
-                            tx.input.input().unwrap().as_ref(),
-                        )
-                        .unwrap();
-                        assert_eq!(call.message.as_ref(), &ATTESTED_MESSAGE);
-                        assert_eq!(call.attestation.as_ref(), &[0x22; 65]);
+                        let expected = MessageTransmitterV2::receiveMessageCall {
+                            message: Bytes::copy_from_slice(&ATTESTED_MESSAGE),
+                            attestation: Bytes::from(vec![0x22; 65]),
+                        };
+                        assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
                     }
 
                     let payload = match method {
@@ -3556,7 +3555,10 @@ mod tests {
         #[tokio::test]
         async fn unused_message_submits_mint() {
             let (result, methods) = run(Scenario::MintSucceeds).await;
-            assert!(matches!(result, Ok(MintResult::Minted(_))));
+            assert_eq!(
+                result.unwrap(),
+                MintResult::Minted(TxHash::repeat_byte(0x01))
+            );
             assert_eq!(methods, ["eth_call", "eth_sendTransaction"]);
         }
 
