@@ -251,10 +251,8 @@ pub enum CctpError {
     #[error("Transaction not found: {tx_hash}")]
     TransactionNotFound { tx_hash: TxHash },
 
-    /// The transaction receipt was found but did not contain a `MessageSent`
-    /// log. This indicates the transaction did not emit the CCTP bridge
-    /// event — typically because the call hit the wrong contract or
-    /// reverted before reaching the burn step.
+    /// The receipt contained no `MessageSent` log from the configured
+    /// source transmitter for this protocol version.
     #[error("MessageSent event not found in transaction logs: {tx_hash}")]
     MessageSentEventMissing { tx_hash: TxHash },
 

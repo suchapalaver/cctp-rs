@@ -16,7 +16,6 @@ use alloy_chains::NamedChain;
 use alloy_network::Ethereum;
 use alloy_primitives::{hex, Address, Bytes, FixedBytes, TxHash, U256};
 use alloy_provider::Provider;
-use alloy_sol_types::SolEvent;
 use async_trait::async_trait;
 use bon::{bon, Builder};
 use reqwest::{Client, Response};
@@ -48,7 +47,6 @@ use super::config::{
     TRANSFER_FEES_PATH_V2_PREFIX,
 };
 use crate::contracts::erc20::Erc20Contract;
-use crate::contracts::message_transmitter::MessageTransmitter::MessageSent;
 use crate::contracts::v2::{MessageTransmitterV2Contract, TokenMessengerV2Contract};
 
 /// Circle Iris query parameter that opts a route-fee request into Forwarding
@@ -676,7 +674,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         Ok(fee.max_fee_with_buffer_percent(amount, buffer_percent)?)
     }
 
-    /// Gets the `MessageSent` event data from a CCTP v2 bridge transaction
+    /// Returns the first `MessageSent` event from the configured source
+    /// transmitter for this protocol version. Logs from other contracts are ignored.
     ///
     /// **⚠️ WARNING**: For v2 transfers, the message extracted from transaction logs contains
     /// zeros in the nonce field (bytes 12-44). Circle's attestation service fills in the actual
@@ -721,39 +720,11 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             };
 
             if let Some(tx_receipt) = tx_receipt {
-                // Calculate the event topic by hashing the event signature
-                let message_sent_topic = alloy_primitives::keccak256(b"MessageSent(bytes)");
-
-                let message_sent_log = tx_receipt
-                    .inner
-                    .logs()
-                    .iter()
-                    .find(|log| {
-                        log.topics()
-                            .first()
-                            .is_some_and(|topic| topic.as_slice() == message_sent_topic)
-                    })
-                    .ok_or_else(|| {
-                        spans::record_error_with_context(
-                            "MessageSentEventNotFound",
-                            "MessageSent event not found in transaction logs",
-                            Some(&format!(
-                                "Transaction contained {} logs but none matched MessageSent signature",
-                                tx_receipt.inner.logs().len()
-                            )),
-                        );
-                        error!(
-                            available_logs = tx_receipt.inner.logs().len(),
-                            event = "message_sent_event_not_found"
-                        );
-                        CctpError::MessageSentEventMissing { tx_hash }
-                    })?;
-
-                // Decode the log data using the generated event bindings
-                let decoded = MessageSent::abi_decode_data(&message_sent_log.data().data)?;
-
-                let message_sent_event = decoded.0.to_vec();
-                let message_hash = alloy_primitives::keccak256(&message_sent_event);
+                let (message_sent_event, message_hash) = super::extract_message_sent(
+                    tx_receipt.inner.logs(),
+                    self.source_chain.message_transmitter_v2_address()?,
+                    tx_hash,
+                )?;
 
                 info!(
                     message_hash = %hex::encode(message_hash),
