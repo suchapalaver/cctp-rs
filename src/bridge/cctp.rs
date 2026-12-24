@@ -11,7 +11,6 @@ use alloy_chains::NamedChain;
 use alloy_network::Ethereum;
 use alloy_primitives::{hex, Address, FixedBytes, TxHash};
 use alloy_provider::Provider;
-use alloy_sol_types::SolEvent;
 use async_trait::async_trait;
 use bon::Builder;
 use reqwest::{Client, Response};
@@ -22,7 +21,6 @@ use url::Url;
 
 use super::bridge_trait::CctpBridge;
 use super::config::{iris_api_url, PollingConfig, ATTESTATION_PATH_V1};
-use crate::contracts::message_transmitter::MessageTransmitter::MessageSent;
 use crate::protocol::FinalityThreshold;
 
 /// CCTP v1 bridge implementation
@@ -111,7 +109,8 @@ impl<P: Provider<Ethereum> + Clone> Cctp<P> {
         &self.recipient
     }
 
-    /// Gets the `MessageSent` event data from a CCTP bridge transaction
+    /// Returns the first `MessageSent` event from the configured source
+    /// transmitter for this protocol version. Logs from other contracts are ignored.
     ///
     /// # Arguments
     ///
@@ -145,39 +144,11 @@ impl<P: Provider<Ethereum> + Clone> Cctp<P> {
             };
 
             if let Some(tx_receipt) = tx_receipt {
-                // Calculate the event topic by hashing the event signature
-                let message_sent_topic = alloy_primitives::keccak256(b"MessageSent(bytes)");
-
-                let message_sent_log = tx_receipt
-                    .inner
-                    .logs()
-                    .iter()
-                    .find(|log| {
-                        log.topics()
-                            .first()
-                            .is_some_and(|topic| topic.as_slice() == message_sent_topic)
-                    })
-                    .ok_or_else(|| {
-                        spans::record_error_with_context(
-                            "MessageSentEventNotFound",
-                            "MessageSent event not found in transaction logs",
-                            Some(&format!(
-                                "Transaction contained {} logs but none matched MessageSent signature",
-                                tx_receipt.inner.logs().len()
-                            )),
-                        );
-                        error!(
-                            available_logs = tx_receipt.inner.logs().len(),
-                            event = "message_sent_event_not_found"
-                        );
-                        CctpError::MessageSentEventMissing { tx_hash }
-                    })?;
-
-                // Decode the log data using the generated event bindings
-                let decoded = MessageSent::abi_decode_data(&message_sent_log.data().data)?;
-
-                let message_sent_event = decoded.0.to_vec();
-                let message_hash = alloy_primitives::keccak256(&message_sent_event);
+                let (message_sent_event, message_hash) = super::extract_message_sent(
+                    tx_receipt.inner.logs(),
+                    self.source_chain.message_transmitter_address()?,
+                    tx_hash,
+                )?;
 
                 info!(
                     message_hash = %hex::encode(message_hash),

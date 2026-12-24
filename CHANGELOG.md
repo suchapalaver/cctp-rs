@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- V1 and V2 `get_message_sent_event` now check the source transmitter address
+  before decoding logs. A different contract emitting the same event can no
+  longer supply the returned message and hash ([#199](https://github.com/suchapalaver/cctp-rs/issues/199)).
 - V2 `mint_if_needed` now rechecks the attested nonce on the destination
   after a submission error suggests a relayer race. If the nonce is still
   unused, the check fails or the 30-second recheck times out, callers
