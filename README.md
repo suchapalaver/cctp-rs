@@ -136,7 +136,7 @@ bridge builder rejects them. To change a decision, follow
 ### Protocol currency roadmap
 
 Circle's current
-[supported blockchains and domains](https://developers.circle.com/cctp/concepts/supported-chains-and-domains)
+[supported blockchains and domains](https://developers.circle.com/crosschain-transfers/supported-blockchains)
 docs list 31 current CCTP domain IDs through X Layer (37), plus the
 V1 legacy-only Noble (4) domain. The parser table tracks
 the current 31-domain CCTP table; bridge routing remains a separate,
@@ -158,13 +158,17 @@ python3 scripts/check_cctp_protocol_drift.py
 
 The scheduled/manual `CCTP Protocol Drift` workflow runs the same command
 against Circle's published Markdown docs and compares the domain table, V1
-legacy-only table, token availability, Standard/Fast/Upfront/Forwarding
-capability matrix, CCTP v2 contracts, and USDC/EURC addresses with the
-checked-in authority snapshot. Normal Rust CI independently checks both the
-Lean executable tables and production SDK APIs against that offline snapshot.
-Drift is a maintenance signal: file or update an issue first, then convert the
-change into parser-only, bridge-route, asset-support, address, or
-capability-gate work before advertising new protocol support.
+legacy-only table, token availability, transfer and forwarding capabilities,
+upfront fees, non-USDC deployments, CCTP v2 contracts, and USDC/EURC identifiers
+with the checked-in authority snapshot. A deployment flag alone does not
+establish SDK support for a token or route. Normal Rust CI independently checks
+the Lean executable tables and production SDK APIs against that offline snapshot.
+
+A failed scheduled check opens one GitHub issue. A changed failure adds a
+comment with the new run link. Identical failures stay quiet, and the next
+successful scheduled check closes the issue. Manual runs leave issues alone.
+Review any differences before refreshing the snapshot and track SDK changes
+separately before advertising new protocol support.
 
 ### Asset-aware V2 burns
 
@@ -684,6 +688,10 @@ Pass the canonical burn message returned by `get_attestation` to all three
 patterns below. The bridge checks the attested nonce in the destination
 contract's `usedNonces` mapping. The source `MessageSent` event still contains
 a zero nonce, which the bridge rejects before making an RPC request.
+The destination must return one ABI word containing `0` (unused) or `1`
+(used). Other values stop receipt checks, polling and mint preflight with
+`CctpError::UnexpectedNonceStatus`. If a recheck after a failed submission
+returns an invalid response, `mint_if_needed` preserves the submission error.
 
 #### Option A: Wait for Completion (Recommended)
 

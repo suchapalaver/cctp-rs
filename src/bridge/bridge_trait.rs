@@ -60,7 +60,8 @@ pub trait CctpBridge: Send + Sync {
 
     /// Gets the `MessageSent` event data from a CCTP bridge transaction
     ///
-    /// Extracts the message bytes and computes their hash from the transaction receipt.
+    /// Extracts the first `MessageSent` from the configured source chain's
+    /// transmitter for this protocol version and computes the message hash.
     ///
     /// # Arguments
     ///
@@ -76,7 +77,7 @@ pub trait CctpBridge: Send + Sync {
     ///
     /// Returns an error if:
     /// - The transaction receipt cannot be retrieved
-    /// - The transaction doesn't contain a `MessageSent` event
+    /// - The source transmitter has no matching `MessageSent` event
     /// - The event data cannot be decoded
     async fn get_message_sent_event(&self, tx_hash: TxHash) -> Result<(Vec<u8>, FixedBytes<32>)>;
 

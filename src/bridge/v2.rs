@@ -16,7 +16,6 @@ use alloy_chains::NamedChain;
 use alloy_network::Ethereum;
 use alloy_primitives::{hex, Address, Bytes, FixedBytes, TxHash, U256};
 use alloy_provider::Provider;
-use alloy_sol_types::SolEvent;
 use async_trait::async_trait;
 use bon::{bon, Builder};
 use reqwest::{Client, Response};
@@ -36,9 +35,9 @@ use super::transfer_mode::TransferMode;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "tx_hash", rename_all = "snake_case")]
 pub enum MintResult {
-    /// We successfully minted (includes the transaction hash)
+    /// The provider returned a transaction hash. Execution is still unconfirmed.
     Minted(TxHash),
-    /// Already relayed by a third party (transfer was successful)
+    /// The destination transmitter reported the attested nonce as used.
     AlreadyRelayed,
 }
 
@@ -48,7 +47,6 @@ use super::config::{
     TRANSFER_FEES_PATH_V2_PREFIX,
 };
 use crate::contracts::erc20::Erc20Contract;
-use crate::contracts::message_transmitter::MessageTransmitter::MessageSent;
 use crate::contracts::v2::{MessageTransmitterV2Contract, TokenMessengerV2Contract};
 
 /// Circle Iris query parameter that opts a route-fee request into Forwarding
@@ -676,7 +674,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         Ok(fee.max_fee_with_buffer_percent(amount, buffer_percent)?)
     }
 
-    /// Gets the `MessageSent` event data from a CCTP v2 bridge transaction
+    /// Returns the first `MessageSent` event from the configured source
+    /// transmitter for this protocol version. Logs from other contracts are ignored.
     ///
     /// **⚠️ WARNING**: For v2 transfers, the message extracted from transaction logs contains
     /// zeros in the nonce field (bytes 12-44). Circle's attestation service fills in the actual
@@ -721,39 +720,11 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             };
 
             if let Some(tx_receipt) = tx_receipt {
-                // Calculate the event topic by hashing the event signature
-                let message_sent_topic = alloy_primitives::keccak256(b"MessageSent(bytes)");
-
-                let message_sent_log = tx_receipt
-                    .inner
-                    .logs()
-                    .iter()
-                    .find(|log| {
-                        log.topics()
-                            .first()
-                            .is_some_and(|topic| topic.as_slice() == message_sent_topic)
-                    })
-                    .ok_or_else(|| {
-                        spans::record_error_with_context(
-                            "MessageSentEventNotFound",
-                            "MessageSent event not found in transaction logs",
-                            Some(&format!(
-                                "Transaction contained {} logs but none matched MessageSent signature",
-                                tx_receipt.inner.logs().len()
-                            )),
-                        );
-                        error!(
-                            available_logs = tx_receipt.inner.logs().len(),
-                            event = "message_sent_event_not_found"
-                        );
-                        CctpError::MessageSentEventMissing { tx_hash }
-                    })?;
-
-                // Decode the log data using the generated event bindings
-                let decoded = MessageSent::abi_decode_data(&message_sent_log.data().data)?;
-
-                let message_sent_event = decoded.0.to_vec();
-                let message_hash = alloy_primitives::keccak256(&message_sent_event);
+                let (message_sent_event, message_hash) = super::extract_message_sent(
+                    tx_receipt.inner.logs(),
+                    self.source_chain.message_transmitter_v2_address()?,
+                    tx_hash,
+                )?;
 
                 info!(
                     message_hash = %hex::encode(message_hash),
@@ -1271,6 +1242,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// Queries the destination transmitter's `usedNonces` mapping with the
     /// attested header nonce. Malformed burn messages and zero-nonce event
     /// placeholders fail before any RPC request.
+    /// A status other than 0 or 1 returns [`CctpError::UnexpectedNonceStatus`].
     ///
     /// # Arguments
     ///
@@ -1310,9 +1282,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             event = "checking_message_received_status"
         );
 
-        Ok(message_transmitter
-            .is_message_received(nonce.into())
-            .await?)
+        Ok(message_transmitter.read_nonce(nonce.into()).await?)
     }
 
     /// Wait until a message has been received on the destination chain
@@ -1331,6 +1301,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// # Returns
     ///
     /// * `Ok(())` when the message has been received
+    /// * [`CctpError::UnexpectedNonceStatus`] immediately for an unexpected nonce status
     /// * `Err(CctpError::ReceiveTimeout)` if max attempts exceeded.
     ///   This is distinct from [`CctpError::AttestationTimeout`] — by
     ///   the time this method runs, attestation has already succeeded;
@@ -1434,11 +1405,14 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         .await
     }
 
-    /// Attempt to mint, gracefully handling if already relayed
+    /// Submit a mint only if the destination transmitter reports the attested nonce as unused.
     ///
-    /// This is the recommended method for production use. It uses a **conservative**
-    /// strategy: always checks [`Self::is_message_received`] before attempting to mint.
-    /// This avoids wasted gas on failed transactions when relayers are active.
+    /// An unexpected nonce status at preflight stops submission with
+    /// [`CctpError::UnexpectedNonceStatus`].
+    /// If submission fails with a [possible relay error](CctpError::is_already_relayed),
+    /// this checks the same nonce once more, with a 30-second timeout on that
+    /// read. An unused nonce, unexpected status, failed read or timeout returns the original
+    /// submission error. The mint is never resubmitted.
     ///
     /// # Arguments
     ///
@@ -1448,8 +1422,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// # Returns
     ///
-    /// * `Ok(MintResult::Minted(tx_hash))` if we successfully minted
-    /// * `Ok(MintResult::AlreadyRelayed)` if a relayer completed the transfer
+    /// * `Ok(MintResult::Minted(tx_hash))` on submission, without waiting for execution
+    /// * `Ok(MintResult::AlreadyRelayed)` if either check observes the nonce as used
     ///
     /// # Example
     ///
@@ -1461,8 +1435,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// ).await?;
     ///
     /// match bridge.mint_if_needed(message, attestation, from).await? {
-    ///     MintResult::Minted(tx) => println!("We minted: {tx}"),
-    ///     MintResult::AlreadyRelayed => println!("Relayer completed it!"),
+    ///     MintResult::Minted(tx) => println!("Submitted mint: {tx}"),
+    ///     MintResult::AlreadyRelayed => println!("Destination confirmed receipt"),
     /// }
     /// ```
     pub async fn mint_if_needed(
@@ -1471,8 +1445,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         attestation: AttestationBytes,
         from: Address,
     ) -> Result<MintResult> {
-        // Conservative approach: always check first to avoid wasted gas
-        if self.is_message_received(&message_bytes).await? {
+        let nonce = attested_nonce(&message_bytes)?;
+        if self.is_nonce_used(nonce).await? {
             info!(version = "v2", event = "mint_skipped_already_relayed");
             return Ok(MintResult::AlreadyRelayed);
         }
@@ -1487,10 +1461,15 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                 );
                 Ok(MintResult::Minted(tx_hash))
             }
-            Err(e) => {
-                // Race condition: relayer may have completed between our check and mint
-                // Use typed error detection instead of string matching
-                if e.is_already_relayed() {
+            Err(e) if e.is_already_relayed() => {
+                // The error may refer to the sender's account nonce. Only a
+                // positive CCTP receipt can supersede the submission error.
+                let recheck = tokio::time::timeout(
+                    Duration::from_secs(crate::DEFAULT_TIMEOUT_SECS),
+                    self.is_nonce_used(nonce),
+                )
+                .await;
+                if matches!(recheck, Ok(Ok(true))) {
                     info!(
                         original_error = %e,
                         version = "v2",
@@ -1501,6 +1480,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                     Err(e)
                 }
             }
+            Err(e) => Err(e),
         }
     }
 
@@ -3277,12 +3257,13 @@ mod tests {
         use super::*;
         use crate::contracts::v2::MessageTransmitterV2;
         use alloy_json_rpc::{
-            ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload,
+            ErrorPayload, RequestPacket, Response, ResponsePacket, ResponsePayload, RpcError,
         };
         use alloy_provider::ProviderBuilder;
         use alloy_rpc_client::RpcClient;
         use alloy_rpc_types::TransactionRequest;
         use alloy_sol_types::SolCall;
+        use serde_json::value::to_raw_value;
         use std::sync::{Arc, Mutex};
         use std::task::{Context, Poll};
         use tower::Service;
@@ -3296,8 +3277,15 @@ mod tests {
         #[derive(Clone, Copy)]
         enum Scenario {
             AlreadyReceived,
+            InvalidPreflight(U256),
+            InvalidRecheck(U256),
             MintSucceeds,
             RelayerWinsRace,
+            SenderNonceUsed,
+            MisleadingRpcData,
+            MisleadingLocalError,
+            RecheckFails,
+            RecheckStalls,
             MintFails,
         }
 
@@ -3336,13 +3324,30 @@ mod tests {
                         panic!("lifecycle methods do not issue batch requests");
                     };
                     let id = req.id().clone();
-                    let method = req.method().to_string();
-                    methods
-                        .lock()
-                        .expect("captured-method mutex")
-                        .push(method.clone());
+                    let method = req.method();
+                    let after_send = {
+                        let mut methods = methods.lock().expect("captured-method mutex");
+                        let sent = methods.last().is_some_and(|m| m == "eth_sendTransaction");
+                        methods.push(method.to_owned());
+                        sent
+                    };
 
-                    let payload = match method.as_str() {
+                    if method == "eth_sendTransaction" {
+                        let (tx,): (TransactionRequest,) =
+                            serde_json::from_str(req.params().unwrap().get()).unwrap();
+                        assert_eq!(
+                            tx.to,
+                            Some(crate::CCTP_V2_MESSAGE_TRANSMITTER_MAINNET.into())
+                        );
+                        assert_eq!(tx.from, Some(Address::repeat_byte(0xaa)));
+                        let expected = MessageTransmitterV2::receiveMessageCall {
+                            message: Bytes::copy_from_slice(&ATTESTED_MESSAGE),
+                            attestation: Bytes::from(vec![0x22; 65]),
+                        };
+                        assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
+                    }
+
+                    let payload = match method {
                         "eth_call" => {
                             let (tx, _): (TransactionRequest, serde::de::IgnoredAny) =
                                 serde_json::from_str(req.params().unwrap().get()).unwrap();
@@ -3352,37 +3357,55 @@ mod tests {
                             );
                             let expected = MessageTransmitterV2::usedNoncesCall(NONCE);
                             assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
-                            let value = if matches!(scenario, Scenario::AlreadyReceived) {
-                                "0x0000000000000000000000000000000000000000000000000000000000000001"
-                            } else {
-                                "0x0000000000000000000000000000000000000000000000000000000000000000"
+                            let value = match (scenario, after_send) {
+                                (Scenario::RecheckStalls, true) => {
+                                    return std::future::pending().await
+                                }
+                                (Scenario::RecheckFails, true) => {
+                                    return Err(RpcError::local_usage_str("receipt check failed"));
+                                }
+                                (Scenario::InvalidPreflight(status), false)
+                                | (Scenario::InvalidRecheck(status), true) => status,
+                                (Scenario::AlreadyReceived, _)
+                                | (Scenario::RelayerWinsRace, true) => U256::ONE,
+                                _ => U256::ZERO,
                             };
-                            let raw =
-                                serde_json::value::RawValue::from_string(format!("\"{value}\""))
-                                    .expect("static nonce-status JSON parses");
-                            ResponsePayload::Success(raw)
+                            ResponsePayload::Success(
+                                to_raw_value(&FixedBytes::<32>::from(value)).unwrap(),
+                            )
                         }
                         "eth_sendTransaction" => match scenario {
-                            Scenario::MintSucceeds => {
-                                let raw = serde_json::value::RawValue::from_string(
-                                    "\"0x0101010101010101010101010101010101010101010101010101010101010101\""
-                                        .to_string(),
-                                )
-                                .expect("static transaction hash JSON parses");
-                                ResponsePayload::Success(raw)
-                            }
+                            Scenario::MintSucceeds => ResponsePayload::Success(
+                                to_raw_value(&TxHash::repeat_byte(0x01)).unwrap(),
+                            ),
                             Scenario::RelayerWinsRace => ResponsePayload::Failure(ErrorPayload {
                                 code: 3,
                                 message: "execution reverted: nonce already used".into(),
                                 data: None,
                             }),
+                            Scenario::SenderNonceUsed
+                            | Scenario::InvalidRecheck(_)
+                            | Scenario::RecheckFails
+                            | Scenario::RecheckStalls => ResponsePayload::Failure(ErrorPayload {
+                                code: -32000,
+                                message: "sender account nonce already used".into(),
+                                data: None,
+                            }),
+                            Scenario::MisleadingRpcData => ResponsePayload::Failure(ErrorPayload {
+                                code: -32001,
+                                message: "transaction rejected".into(),
+                                data: Some(to_raw_value("request already processed").unwrap()),
+                            }),
+                            Scenario::MisleadingLocalError => {
+                                return Err(RpcError::local_usage_str("request already processed"));
+                            }
                             Scenario::MintFails => ResponsePayload::Failure(ErrorPayload {
                                 code: 3,
                                 message: "execution reverted: invalid attestation".into(),
                                 data: None,
                             }),
-                            Scenario::AlreadyReceived => {
-                                panic!("an already-received message must not submit a mint")
+                            Scenario::AlreadyReceived | Scenario::InvalidPreflight(_) => {
+                                panic!("only an unused nonce permits a mint")
                             }
                         },
                         other => panic!("unexpected lifecycle RPC method: {other}"),
@@ -3401,14 +3424,17 @@ mod tests {
         ) {
             let transport = LifecycleTransport::new(scenario);
             let methods = transport.methods.clone();
-            let provider = ProviderBuilder::new()
+            let destination = ProviderBuilder::new()
                 .disable_recommended_fillers()
                 .connect_client(RpcClient::new(transport, true));
+            let source = ProviderBuilder::new()
+                .disable_recommended_fillers()
+                .connect_mocked_client(Default::default());
             let bridge = CctpV2::builder()
                 .source_chain(NamedChain::Mainnet)
                 .destination_chain(NamedChain::Linea)
-                .source_provider(provider.clone())
-                .destination_provider(provider)
+                .source_provider(source)
+                .destination_provider(destination)
                 .recipient(Address::ZERO)
                 .build();
             (bridge, methods)
@@ -3425,6 +3451,12 @@ mod tests {
                 .await;
             let methods = methods.lock().expect("captured-method mutex").clone();
             (result, methods)
+        }
+
+        async fn run_with_recheck(scenario: Scenario) -> Result<MintResult> {
+            let (result, methods) = run(scenario).await;
+            assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
+            result
         }
 
         #[tokio::test]
@@ -3454,6 +3486,31 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(err, CctpError::ReceiveTimeout));
             assert_eq!(*methods.lock().unwrap(), ["eth_call"; 3]);
+        }
+
+        #[rstest]
+        #[case::unexpected(U256::from(2))]
+        #[case::max(U256::MAX)]
+        #[tokio::test(start_paused = true)]
+        async fn unexpected_status_stops_reads_polling_and_mint(#[case] status: U256) {
+            let scenario = Scenario::InvalidPreflight(status);
+            let (bridge, methods) = bridge(scenario);
+            let direct = bridge.is_message_received(&ATTESTED_MESSAGE).await;
+            assert_eq!(*methods.lock().unwrap(), ["eth_call"]);
+            let poll = bridge
+                .wait_for_receive(
+                    &ATTESTED_MESSAGE,
+                    Some(PollingConfig::try_new(3, 1).unwrap()),
+                )
+                .await;
+            assert_eq!(*methods.lock().unwrap(), ["eth_call"; 2]);
+            let (mint, methods) = run(scenario).await;
+            assert_eq!(methods, ["eth_call"]);
+            for error in [direct.unwrap_err(), poll.unwrap_err(), mint.unwrap_err()] {
+                assert!(
+                    matches!(error, CctpError::UnexpectedNonceStatus { status: actual } if actual == status)
+                );
+            }
         }
 
         #[tokio::test]
@@ -3505,15 +3562,57 @@ mod tests {
         #[tokio::test]
         async fn unused_message_submits_mint() {
             let (result, methods) = run(Scenario::MintSucceeds).await;
-            assert!(matches!(result, Ok(MintResult::Minted(_))));
+            assert_eq!(
+                result.unwrap(),
+                MintResult::Minted(TxHash::repeat_byte(0x01))
+            );
             assert_eq!(methods, ["eth_call", "eth_sendTransaction"]);
         }
 
         #[tokio::test]
         async fn relayer_race_converges_to_already_relayed() {
-            let (result, methods) = run(Scenario::RelayerWinsRace).await;
+            let result = run_with_recheck(Scenario::RelayerWinsRace).await;
             assert_eq!(result.unwrap(), MintResult::AlreadyRelayed);
-            assert_eq!(methods, ["eth_call", "eth_sendTransaction"]);
+        }
+
+        #[rstest]
+        #[case::still_unused(Scenario::SenderNonceUsed)]
+        #[case::unexpected(Scenario::InvalidRecheck(U256::from(2)))]
+        #[case::max(Scenario::InvalidRecheck(U256::MAX))]
+        #[case::recheck_failed(Scenario::RecheckFails)]
+        #[case::recheck_stalled(Scenario::RecheckStalls)]
+        #[tokio::test(start_paused = true)]
+        async fn sender_nonce_error_does_not_confirm_receipt(#[case] scenario: Scenario) {
+            // A missing recovery deadline must fail the test instead of hanging it.
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(31), run_with_recheck(scenario))
+                .await
+                .expect("the recheck must finish within the 30-second recovery budget");
+            if matches!(scenario, Scenario::RecheckStalls) {
+                assert!(start.elapsed() >= Duration::from_secs(30));
+            }
+            let err = result.expect_err("the CCTP nonce was never observed as used");
+            assert!(matches!(err, CctpError::Rpc(RpcError::ErrorResp(payload))
+                if payload.code == -32000 && payload.message == "sender account nonce already used"));
+        }
+
+        #[tokio::test]
+        async fn misleading_rpc_data_preserves_the_send_error() {
+            let result = run_with_recheck(Scenario::MisleadingRpcData).await;
+            let err = result.expect_err("RPC error data cannot establish receipt");
+            assert!(matches!(err, CctpError::Rpc(RpcError::ErrorResp(payload))
+                if payload.code == -32001 && payload.message == "transaction rejected"
+                    && payload.data.as_ref().unwrap().get() == r#""request already processed""#));
+        }
+
+        #[tokio::test]
+        async fn misleading_local_error_preserves_the_send_error() {
+            let result = run_with_recheck(Scenario::MisleadingLocalError).await;
+            let err = result.expect_err("a local error cannot establish receipt");
+            assert!(
+                matches!(err, CctpError::Rpc(RpcError::LocalUsageError(source))
+                if source.to_string() == "request already processed")
+            );
         }
 
         #[tokio::test]

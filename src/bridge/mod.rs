@@ -22,9 +22,46 @@ pub use multicall::{batch_token_state, TokenState};
 pub use transfer_mode::TransferMode;
 pub use v2::{CctpV2, MintResult};
 
-use crate::error::{AttestationFailureKind, CctpError};
+use crate::contracts::message_transmitter::MessageTransmitter::MessageSent;
+use crate::error::{AttestationFailureKind, CctpError, Result};
 use crate::spans;
+use alloy_primitives::{keccak256, Address, TxHash, B256};
+use alloy_rpc_types::Log;
+use alloy_sol_types::SolEvent;
 use tracing::error;
+
+// V1 and V2 share the MessageSent(bytes) signature. Check the source
+// transmitter before decoding so unrelated logs cannot supply the message.
+fn extract_message_sent(
+    logs: &[Log],
+    source_transmitter: Address,
+    tx_hash: TxHash,
+) -> Result<(Vec<u8>, B256)> {
+    let log = logs
+        .iter()
+        .find(|log| {
+            log.address() == source_transmitter
+                && log.topic0() == Some(&MessageSent::SIGNATURE_HASH)
+        })
+        .ok_or_else(|| {
+            spans::record_error_with_context(
+                "MessageSentEventNotFound",
+                "MessageSent event not found in transaction logs",
+                Some(&format!(
+                    "None of {} logs matched MessageSent from {source_transmitter}",
+                    logs.len()
+                )),
+            );
+            error!(
+                available_logs = logs.len(),
+                %source_transmitter,
+                event = "message_sent_event_not_found"
+            );
+            CctpError::MessageSentEventMissing { tx_hash }
+        })?;
+    let message = MessageSent::abi_decode_data(&log.data().data)?.0;
+    Ok((message.to_vec(), keccak256(&message)))
+}
 
 pub(super) fn attestation_api_reported_failed() -> CctpError {
     spans::record_error_with_context(

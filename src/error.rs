@@ -19,7 +19,7 @@ use thiserror::Error;
 #[error("restricted destination caller must be a non-zero bytes32 value")]
 pub struct InvalidDestinationCaller;
 
-/// Known revert reason patterns that indicate a message was already processed.
+/// Revert phrases that may indicate a relay race.
 /// These are matched case-insensitively against error messages.
 const ALREADY_RELAYED_PATTERNS: &[&str] = &[
     "nonce already used",
@@ -245,16 +245,18 @@ pub enum CctpError {
     #[error("CCTP v2 message has a placeholder nonce, use the attested message from Iris")]
     PlaceholderNonce,
 
+    /// The destination transmitter returned a value outside the V2 nonce status domain.
+    #[error("unexpected CCTP v2 usedNonces status {status}, expected 0 or 1")]
+    UnexpectedNonceStatus { status: U256 },
+
     /// The source-chain RPC returned no receipt for the given transaction
     /// hash. The transaction may not have been mined yet, may have been
     /// dropped, or the queried node may not have indexed it.
     #[error("Transaction not found: {tx_hash}")]
     TransactionNotFound { tx_hash: TxHash },
 
-    /// The transaction receipt was found but did not contain a `MessageSent`
-    /// log. This indicates the transaction did not emit the CCTP bridge
-    /// event — typically because the call hit the wrong contract or
-    /// reverted before reaching the burn step.
+    /// The receipt contained no `MessageSent` log from the configured
+    /// source transmitter for this protocol version.
     #[error("MessageSent event not found in transaction logs: {tx_hash}")]
     MessageSentEventMissing { tx_hash: TxHash },
 
@@ -310,27 +312,15 @@ pub enum CctpError {
 }
 
 impl CctpError {
-    /// Checks if this error indicates that a CCTP message was already relayed.
+    /// Checks whether this error suggests a possible relay race.
     ///
-    /// This is common in CCTP v2 where third-party relayers may complete transfers
-    /// before your application. When this returns `true`, the transfer was successful
-    /// (just not by us).
+    /// Matches [`AlreadyRelayed`](Self::AlreadyRelayed) directly. For RPC and
+    /// contract transport errors, this heuristic checks RPC messages, error
+    /// data and local error text. A match can refer to a sender's account
+    /// nonce and cannot establish that the destination received the message.
     ///
-    /// Detects the explicit [`AlreadyRelayed`](Self::AlreadyRelayed) variant
-    /// directly; for [`Rpc`](Self::Rpc) and the transport-error subset of
-    /// [`Contract`](Self::Contract), inspects the RPC error payload's message
-    /// and data fields against known revert phrases for robustness across
-    /// different RPC providers.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// match bridge.mint(message, attestation, from).await {
-    ///     Ok(tx_hash) => println!("Minted: {tx_hash}"),
-    ///     Err(e) if e.is_already_relayed() => println!("Already relayed by third party"),
-    ///     Err(e) => return Err(e),
-    /// }
-    /// ```
+    /// Prefer [`crate::CctpV2Bridge::mint_if_needed`], which verifies receipt
+    /// for the attested nonce before reporting [`crate::MintResult::AlreadyRelayed`].
     pub fn is_already_relayed(&self) -> bool {
         match self {
             // Explicit AlreadyRelayed variant
@@ -349,7 +339,7 @@ impl CctpError {
         }
     }
 
-    /// Checks if an RPC error indicates the message was already relayed.
+    /// Checks for a possible relay race in RPC or local error text.
     fn rpc_error_is_already_relayed(error: &RpcError<TransportErrorKind>) -> bool {
         match error {
             // Check error response payload for revert reasons

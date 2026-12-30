@@ -15,8 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 DEFAULT_SUPPORTED_PAGE = (
-    "https://developers.circle.com/cctp/concepts/"
-    "supported-chains-and-domains.md"
+    "https://developers.circle.com/crosschain-transfers/supported-blockchains.md"
 )
 DEFAULT_CONTRACT_ADDRESSES_PAGE = (
     "https://developers.circle.com/cctp/references/contract-addresses.md"
@@ -47,13 +46,19 @@ NAME_ALIASES = {
     "starknet": "starknet",
 }
 
-EXPECTED_CAPABILITY_COLUMNS = [
-    "Blockchain",
-    "Source (Standard transfer)",
-    "Source (Fast transfer)",
-    "Source (Upfront fees)",
-    "Forwarding Service",
-]
+CAPABILITY_COLUMNS = {
+    "standard_transfer": "Standard Transfer",
+    "fast_transfer": "Fast Transfer",
+    "upfront_fees": "Upfront fees",
+    "forwarding_service": "Forwarding Service",
+    "non_usdc_deployment": "CCTP for non-USDC",
+}
+SPLIT_TABLE_COLUMNS = {
+    "standard_transfer": "Source (Standard transfer)",
+    "fast_transfer": "Source (Fast transfer)",
+    "upfront_fees": "Source (Upfront fees)",
+    "forwarding_service": "Forwarding Service",
+}
 
 
 class ParseError(Exception):
@@ -213,10 +218,7 @@ def main() -> int:
     print(f"- Source: {published['source']}")
     print(f"- Current CCTP domains: {published['current_cctp_domain_count']}")
     print(f"- V1 legacy-only domains: {len(published['v1_legacy_only_domains'])}")
-    print(
-        "- Capability rows: "
-        f"{len(published['capabilities'])} standard/fast/upfront/forwarding entries"
-    )
+    print(f"- Capability rows: {len(published['capabilities'])} CCTP entries")
     address_tables = published["address_tables"]
     print(
         "- Address rows: "
@@ -243,49 +245,76 @@ def read_text_source(source: str) -> str:
 
 
 def parse_supported_page(text: str, source: str) -> dict[str, object]:
-    capability_columns, capability_rows = parse_markdown_table(
-        section(text, "Supported blockchains")
-    )
-    domain_columns, domain_rows = parse_markdown_table(section(text, "Domain identifiers"))
-    v1_columns, v1_rows = parse_markdown_table(section(text, "CCTP V1 (Legacy) only"))
+    if re.search(r"^## CCTP\s*$", text, re.MULTILINE):
+        # The CCTP section also contains V1 and token tables. Gateway has
+        # its own domain list and must never contribute CCTP rows.
+        cctp = section(text, "CCTP")
+        table = re.split(r"^### ", cctp, maxsplit=1, flags=re.MULTILINE)[0]
+        capability_columns, capability_rows = parse_markdown_table(table)
+        fields = CAPABILITY_COLUMNS
+        expected = ["Blockchain", "Domain ID", *fields.values()]
+        domain_rows = capability_rows
+        domain_column = "Domain ID"
+        token_text = subsection(cctp, "Supported tokens")
+        v1_text = subsection(cctp, "Blockchains supported only by V1")
+    else:
+        # Older snapshots and Markdown fixtures have separate domain and
+        # capability tables, with no non-USDC deployment information.
+        capability_columns, capability_rows = parse_markdown_table(
+            section(text, "Supported blockchains")
+        )
+        fields = SPLIT_TABLE_COLUMNS
+        expected = ["Blockchain", *fields.values()]
+        domain_columns, domain_rows = parse_markdown_table(
+            section(text, "Domain identifiers")
+        )
+        if domain_columns != ["Domain", "Blockchain"]:
+            raise ParseError(f"domain identifier table columns changed: {domain_columns!r}")
+        domain_column = "Domain"
+        token_text = section(text, "Supported tokens")
+        v1_text = section(text, "CCTP V1 (Legacy) only")
 
-    if capability_columns != EXPECTED_CAPABILITY_COLUMNS:
+    if capability_columns != expected:
         raise ParseError(
             "supported blockchains table columns changed: "
             f"{capability_columns!r}"
         )
-    if domain_columns != ["Domain", "Blockchain"]:
-        raise ParseError(f"domain identifier table columns changed: {domain_columns!r}")
-    if v1_columns[:2] != ["Blockchain", "Domain"]:
+    v1_columns, v1_rows = parse_markdown_table(v1_text)
+    if v1_columns not in (
+        ["Blockchain", "Domain"],
+        ["Blockchain", "Domain", "Documentation"],
+    ):
         raise ParseError(f"V1 legacy table columns changed: {v1_columns!r}")
 
     domains = [
         {
-            "domain": parse_int(row["Domain"], "domain identifier"),
-            "blockchain": normalize_cell(row["Blockchain"]),
+            "domain": parse_int(row[domain_column], "domain identifier"),
+            "blockchain": "BNB Smart Chain"
+            if row["Blockchain"] == "BNB Smart Chain (USYC only)"
+            else row["Blockchain"],
         }
         for row in domain_rows
     ]
     domains.sort(key=lambda row: row["domain"])
+    if len(domain_map(domains)) != len(domains):
+        raise ParseError("duplicate CCTP domain identifier")
 
     capabilities = []
     for row in capability_rows:
-        capabilities.append(
-            {
-                "blockchain": public_blockchain_name(row["Blockchain"]),
-                "standard_transfer": parse_capability_value(
-                    row["Source (Standard transfer)"]
-                ),
-                "fast_transfer": parse_capability_value(
-                    row["Source (Fast transfer)"]
-                ),
-                "upfront_fees": parse_capability_value(row["Source (Upfront fees)"]),
-                "forwarding_service": parse_capability_value(
-                    row["Forwarding Service"]
-                ),
-            }
-        )
+        capability: dict[str, object] = {
+            "blockchain": public_blockchain_name(row["Blockchain"])
+        }
+        for field, column in fields.items():
+            value = row[column]
+            # The reviewed footnote excludes post-mint actions and wrapper
+            # contracts while preserving standard forwarding.
+            if field == "forwarding_service" and value == rf"{CHECK_MARK} \*":
+                value = CHECK_MARK
+            capability[field] = parse_capability_value(value)
+        capabilities.append(capability)
     capabilities.sort(key=lambda row: name_key(row["blockchain"]))
+    if len(capability_map(capabilities)) != len(capabilities):
+        raise ParseError("duplicate CCTP capability row")
 
     v1_legacy_only_domains = [
         {
@@ -302,7 +331,7 @@ def parse_supported_page(text: str, source: str) -> dict[str, object]:
         "capability_columns": capability_columns,
         "domains": domains,
         "capabilities": capabilities,
-        "tokens": parse_supported_tokens(section(text, "Supported tokens")),
+        "tokens": parse_supported_tokens(token_text),
         "v1_legacy_only_domains": v1_legacy_only_domains,
     }
 
@@ -656,17 +685,13 @@ def compare_capabilities(
     for key in sorted(set(snapshot) - set(published)):
         issues.append(f"removed capability row: {snapshot[key]['blockchain']}")
     for key in sorted(set(published) & set(snapshot)):
-        for field in [
-            "standard_transfer",
-            "fast_transfer",
-            "upfront_fees",
-            "forwarding_service",
-        ]:
-            if published[key][field] != snapshot[key][field]:
+        for field in CAPABILITY_COLUMNS:
+            before = snapshot[key].get(field, "missing")
+            after = published[key].get(field, "missing")
+            if after != before:
                 issues.append(
                     f"{published[key]['blockchain']} {field} changed from "
-                    f"{capability_label(snapshot[key][field])} to "
-                    f"{capability_label(published[key][field])}"
+                    f"{capability_label(before)} to {capability_label(after)}"
                 )
 
 

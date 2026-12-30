@@ -166,6 +166,10 @@ suite so it can exercise the private production selector used by
 
 ## Build, test, and development commands
 
+If `cc` is missing on a Nix host, run Cargo through the repository's
+development shell. For the authority and correspondence checks, run
+`nix develop -c cargo test --locked --all-features --test authority_oracle --test lean_model_correspondence`.
+
 - `cargo build --all-targets --all-features` — builds library, tests, examples.
 - `cargo test --all-features --verbose` — runs the full test suite.
 - `cargo test --doc --all-features --verbose` — checks doctests.
@@ -209,9 +213,10 @@ suite so it can exercise the private production selector used by
   USDC-address, and EURC-address Markdown pages, and flags domain, token, V1
   legacy-only, capability, and address drift. Locked CI remains offline and
   checks both Lean executable output and production Rust against the committed
-  authority snapshot. Treat live failures as protocol-maintenance signals;
-  file or update an issue before changing parser, bridge, asset, address, or
-  capability support.
+  authority snapshot. Scheduled failures open an incident issue and changed
+  failures add a comment. The next successful scheduled check closes it.
+  Manual runs leave issues alone. File or update an issue before changing
+  parser, bridge, asset, address, or capability support.
 - GitHub Actions workflows pin `ubuntu-24.04` rather than `ubuntu-latest` so
   CI/runtime drift is deliberate. Do not move runner images as part of unrelated
   changes; validate toolchain, Lean, release, protocol drift, live smoke,

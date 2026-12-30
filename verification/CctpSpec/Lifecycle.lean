@@ -75,7 +75,11 @@ inductive LifecycleEvent where
   | destinationReceived
   | destinationUnused
   | submitMint
+  /-- After a submission error, a second destination read confirmed that
+  the same attested nonce was used. This abstracts over the relayer's identity. -/
   | relayerWonRace
+  /-- Submission failed without a confirmed receipt, including an unused
+  nonce or a failed destination recheck. -/
   | mintFailed
 deriving DecidableEq, Repr
 

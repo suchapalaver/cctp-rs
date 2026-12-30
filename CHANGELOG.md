@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- V2 receipt checks accept only one ABI word containing 0 or 1. Other
+  numeric statuses return `CctpError::UnexpectedNonceStatus` on bridge reads,
+  polling and mint preflight. An invalid recheck preserves the original
+  submission error ([#197](https://github.com/suchapalaver/cctp-rs/issues/197)).
+- V1 and V2 `get_message_sent_event` now check the source transmitter address
+  before decoding logs. A different contract emitting the same event can no
+  longer supply the returned message and hash ([#199](https://github.com/suchapalaver/cctp-rs/issues/199)).
+- V2 `mint_if_needed` now rechecks the attested nonce on the destination
+  after a submission error suggests a relayer race. If the nonce is still
+  unused, the check fails or the 30-second recheck times out, callers
+  receive the original submission error.
+  This prevents unrelated account nonce errors from being reported as
+  `AlreadyRelayed` ([#182](https://github.com/suchapalaver/cctp-rs/issues/182)).
+
 ## [9.0.1] - 2026-12-13
 
 ### Fixed
