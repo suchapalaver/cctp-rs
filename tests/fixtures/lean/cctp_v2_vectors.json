@@ -6031,12 +6031,12 @@
    {"requested_finality": null,
     "message_len_bytes": 377,
     "is_permissionless": true,
-    "is_fast_transfer": false,
+    "is_fast_transfer": true,
     "has_placeholder_nonce": false,
     "has_hooks": true,
     "attested_finality": null},
    "comment":
-   "Maximum uint256 amounts and fees, supported header/body versions, finality values matching no known mode.",
+   "Maximum uint256 amounts and fees. The zero minimum requests Fast despite having no exact threshold enum.",
    "body":
    {"version": 1,
     "mint_recipient":
@@ -6136,7 +6136,175 @@
     "expiration_block": "0",
     "burn_token":
     "0x00000000000000000000000075faf114eafb1bdbe2f0316df893fd58ce46aa4d",
-    "amount": "42"}}],
+    "amount": "42"}},
+  {"raw":
+   "0x00000001000000000000000b11111111111111111111111111111111111111111111111111111111111111110000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a01920000000000000000000000001234567890abcdef1234567890abcdef1234567800000001000003e800000001000000000000000000000000a2d2a41577ce14e20a6c2de999a8ec2bd9fe34af0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a019200000000000000000000000000000000000000000000000000000000002625a00000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa000000000000000000000000000000000000000000000000000000000000009600000000000000000000000000000000000000000000000000000000000000190000000000000000000000000000000000000000000000000000000000bc614edeadbeefcafe",
+   "name": "requested_minimum_1",
+   "header":
+   {"version": 1,
+    "source_domain_name": "ethereum",
+    "source_domain": 0,
+    "sender":
+    "0x0000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa",
+    "recipient":
+    "0x0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a0192",
+    "nonce":
+    "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "min_finality_threshold": 1,
+    "finality_threshold_executed": 1000,
+    "destination_domain_name": "linea",
+    "destination_domain": 11,
+    "destination_caller":
+    "0x0000000000000000000000001234567890abcdef1234567890abcdef12345678"},
+   "derived":
+   {"requested_finality": null,
+    "message_len_bytes": 382,
+    "is_permissionless": false,
+    "is_fast_transfer": true,
+    "has_placeholder_nonce": false,
+    "has_hooks": true,
+    "attested_finality": "fast"},
+   "comment":
+   "Raw requested minimum with a fee cap and hook. Only the minimum determines transfer kind.",
+   "body":
+   {"version": 1,
+    "mint_recipient":
+    "0x0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a0192",
+    "message_sender":
+    "0x0000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa",
+    "max_fee": "150",
+    "hook_data": "0xdeadbeefcafe",
+    "fee_executed": "25",
+    "expiration_block": "12345678",
+    "burn_token":
+    "0x000000000000000000000000a2d2a41577ce14e20a6c2de999a8ec2bd9fe34af",
+    "amount": "2500000"}},
+  {"raw":
+   "0x00000001000000000000000b11111111111111111111111111111111111111111111111111111111111111110000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a01920000000000000000000000001234567890abcdef1234567890abcdef12345678000003e7000007d000000001000000000000000000000000a2d2a41577ce14e20a6c2de999a8ec2bd9fe34af0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a019200000000000000000000000000000000000000000000000000000000002625a00000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa000000000000000000000000000000000000000000000000000000000000009600000000000000000000000000000000000000000000000000000000000000190000000000000000000000000000000000000000000000000000000000bc614edeadbeefcafe",
+   "name": "requested_minimum_999",
+   "header":
+   {"version": 1,
+    "source_domain_name": "ethereum",
+    "source_domain": 0,
+    "sender":
+    "0x0000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa",
+    "recipient":
+    "0x0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a0192",
+    "nonce":
+    "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "min_finality_threshold": 999,
+    "finality_threshold_executed": 2000,
+    "destination_domain_name": "linea",
+    "destination_domain": 11,
+    "destination_caller":
+    "0x0000000000000000000000001234567890abcdef1234567890abcdef12345678"},
+   "derived":
+   {"requested_finality": null,
+    "message_len_bytes": 382,
+    "is_permissionless": false,
+    "is_fast_transfer": true,
+    "has_placeholder_nonce": false,
+    "has_hooks": true,
+    "attested_finality": "standard"},
+   "comment":
+   "Raw requested minimum with a fee cap and hook. Only the minimum determines transfer kind.",
+   "body":
+   {"version": 1,
+    "mint_recipient":
+    "0x0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a0192",
+    "message_sender":
+    "0x0000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa",
+    "max_fee": "150",
+    "hook_data": "0xdeadbeefcafe",
+    "fee_executed": "25",
+    "expiration_block": "12345678",
+    "burn_token":
+    "0x000000000000000000000000a2d2a41577ce14e20a6c2de999a8ec2bd9fe34af",
+    "amount": "2500000"}},
+  {"raw":
+   "0x00000001000000000000000b11111111111111111111111111111111111111111111111111111111111111110000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a01920000000000000000000000001234567890abcdef1234567890abcdef12345678000003e9000007d000000001000000000000000000000000a2d2a41577ce14e20a6c2de999a8ec2bd9fe34af0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a019200000000000000000000000000000000000000000000000000000000002625a00000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa000000000000000000000000000000000000000000000000000000000000009600000000000000000000000000000000000000000000000000000000000000190000000000000000000000000000000000000000000000000000000000bc614edeadbeefcafe",
+   "name": "requested_minimum_1001",
+   "header":
+   {"version": 1,
+    "source_domain_name": "ethereum",
+    "source_domain": 0,
+    "sender":
+    "0x0000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa",
+    "recipient":
+    "0x0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a0192",
+    "nonce":
+    "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "min_finality_threshold": 1001,
+    "finality_threshold_executed": 2000,
+    "destination_domain_name": "linea",
+    "destination_domain": 11,
+    "destination_caller":
+    "0x0000000000000000000000001234567890abcdef1234567890abcdef12345678"},
+   "derived":
+   {"requested_finality": null,
+    "message_len_bytes": 382,
+    "is_permissionless": false,
+    "is_fast_transfer": false,
+    "has_placeholder_nonce": false,
+    "has_hooks": true,
+    "attested_finality": "standard"},
+   "comment":
+   "Raw requested minimum with a fee cap and hook. Only the minimum determines transfer kind.",
+   "body":
+   {"version": 1,
+    "mint_recipient":
+    "0x0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a0192",
+    "message_sender":
+    "0x0000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa",
+    "max_fee": "150",
+    "hook_data": "0xdeadbeefcafe",
+    "fee_executed": "25",
+    "expiration_block": "12345678",
+    "burn_token":
+    "0x000000000000000000000000a2d2a41577ce14e20a6c2de999a8ec2bd9fe34af",
+    "amount": "2500000"}},
+  {"raw":
+   "0x00000001000000000000000b11111111111111111111111111111111111111111111111111111111111111110000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a01920000000000000000000000001234567890abcdef1234567890abcdef12345678ffffffff000007d000000001000000000000000000000000a2d2a41577ce14e20a6c2de999a8ec2bd9fe34af0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a019200000000000000000000000000000000000000000000000000000000002625a00000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa000000000000000000000000000000000000000000000000000000000000009600000000000000000000000000000000000000000000000000000000000000190000000000000000000000000000000000000000000000000000000000bc614edeadbeefcafe",
+   "name": "requested_minimum_4294967295",
+   "header":
+   {"version": 1,
+    "source_domain_name": "ethereum",
+    "source_domain": 0,
+    "sender":
+    "0x0000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa",
+    "recipient":
+    "0x0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a0192",
+    "nonce":
+    "0x1111111111111111111111111111111111111111111111111111111111111111",
+    "min_finality_threshold": 4294967295,
+    "finality_threshold_executed": 2000,
+    "destination_domain_name": "linea",
+    "destination_domain": 11,
+    "destination_caller":
+    "0x0000000000000000000000001234567890abcdef1234567890abcdef12345678"},
+   "derived":
+   {"requested_finality": null,
+    "message_len_bytes": 382,
+    "is_permissionless": false,
+    "is_fast_transfer": false,
+    "has_placeholder_nonce": false,
+    "has_hooks": true,
+    "attested_finality": "standard"},
+   "comment":
+   "Raw requested minimum with a fee cap and hook. Only the minimum determines transfer kind.",
+   "body":
+   {"version": 1,
+    "mint_recipient":
+    "0x0000000000000000000000007f7d081724f0240c64c9e01cde4626602f9a0192",
+    "message_sender":
+    "0x0000000000000000000000008fe6b999dc680ccfdd5bf7eb0974218be2542daa",
+    "max_fee": "150",
+    "hook_data": "0xdeadbeefcafe",
+    "fee_executed": "25",
+    "expiration_block": "12345678",
+    "burn_token":
+    "0x000000000000000000000000a2d2a41577ce14e20a6c2de999a8ec2bd9fe34af",
+    "amount": "2500000"}}],
  "_meta":
  {"generator":
   "verification/: lake exe gen_vectors > ../tests/fixtures/lean/cctp_v2_vectors.json",
