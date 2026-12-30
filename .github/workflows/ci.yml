@@ -87,6 +87,9 @@ jobs:
       - name: Check flake outputs across systems
         run: nix flake check --all-systems
 
+      - name: Build the native Nix package
+        run: nix build --no-link .#default
+
       - name: Check development shell
         run: nix develop -c cargo check --locked --all-targets --all-features
 

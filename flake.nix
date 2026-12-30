@@ -61,9 +61,6 @@
           doCheck = false;
         };
 
-        # Exercise the package build in both locked and refreshed flake checks.
-        checks.package = self.packages.${system}.default;
-
         devShells.default = pkgs.mkShell {
           inherit buildInputs;
 
