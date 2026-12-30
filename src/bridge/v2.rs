@@ -1155,7 +1155,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// This submits the `receiveMessage` transaction with the attestation so
     /// the destination `MessageTransmitterV2` can finalize the mint.
-    /// Rejects malformed burn messages and placeholder nonces before submission.
+    /// Before RPC, this parses the full burn message, rejects a placeholder
+    /// nonce, then checks that the header targets [`Self::destination_domain_id`].
+    /// A mismatch returns [`CctpError::DestinationDomainMismatch`].
     /// Use [`Self::mint_if_needed`] to check for a prior relay first.
     ///
     /// # Arguments
@@ -1191,8 +1193,24 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         attestation: AttestationBytes,
         from: Address,
     ) -> Result<TxHash> {
-        attested_nonce(&message_bytes)?;
+        self.attested_nonce(&message_bytes)?;
         self.submit_mint(message_bytes, attestation, from).await
+    }
+
+    fn attested_nonce(&self, message: &[u8]) -> Result<FixedBytes<32>> {
+        let parsed = crate::ParsedV2Message::parse(message)?;
+        let header = parsed.header();
+        // MessageTransmitterV2 reserves zero as used. Querying an event
+        // placeholder would report a successful relay even before attestation.
+        if header.has_placeholder_nonce() {
+            return Err(CctpError::PlaceholderNonce);
+        }
+        let expected = self.destination_domain_id()?;
+        let actual = header.destination_domain();
+        if actual != expected {
+            return Err(CctpError::DestinationDomainMismatch { expected, actual });
+        }
+        Ok(header.nonce())
     }
 
     async fn submit_mint(
@@ -1240,8 +1258,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// Check if a message has already been received on the destination chain
     ///
     /// Queries the destination transmitter's `usedNonces` mapping with the
-    /// attested header nonce. Malformed burn messages and zero-nonce event
-    /// placeholders fail before any RPC request.
+    /// attested header nonce. The same checks as [`Self::mint`] reject malformed
+    /// messages, placeholder nonces and destination mismatches before RPC.
     /// A status other than 0 or 1 returns [`CctpError::UnexpectedNonceStatus`].
     ///
     /// # Arguments
@@ -1265,7 +1283,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// }
     /// ```
     pub async fn is_message_received(&self, message: &[u8]) -> Result<bool> {
-        let nonce = attested_nonce(message)?;
+        let nonce = self.attested_nonce(message)?;
         self.is_nonce_used(nonce).await
     }
 
@@ -1290,7 +1308,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// Polls the destination chain until the message is processed, regardless
     /// of who relayed it (your application or a third-party relayer). Use this
     /// when you don't need to self-relay and just want to know when the transfer
-    /// is complete.
+    /// is complete. The message must pass the destination and nonce checks
+    /// described in [`Self::mint`] before polling starts.
     ///
     /// # Arguments
     ///
@@ -1325,6 +1344,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         message: &[u8],
         polling_config: Option<PollingConfig>,
     ) -> Result<()> {
+        let nonce = self.attested_nonce(message)?;
         let polling_config = match polling_config {
             Some(config) => config,
             None => {
@@ -1343,7 +1363,6 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         let max_attempts = polling_config.max_attempts();
         let poll_interval = polling_config.poll_interval_secs();
 
-        let nonce = attested_nonce(message)?;
         let message_hash = alloy_primitives::keccak256(message);
         let span = spans::wait_for_receive(
             &message_hash,
@@ -1407,6 +1426,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
 
     /// Submit a mint only if the destination transmitter reports the attested nonce as unused.
     ///
+    /// The message must pass the same checks as [`Self::mint`] before preflight.
     /// An unexpected nonce status at preflight stops submission with
     /// [`CctpError::UnexpectedNonceStatus`].
     /// If submission fails with a [possible relay error](CctpError::is_already_relayed),
@@ -1445,7 +1465,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         attestation: AttestationBytes,
         from: Address,
     ) -> Result<MintResult> {
-        let nonce = attested_nonce(&message_bytes)?;
+        let nonce = self.attested_nonce(&message_bytes)?;
         if self.is_nonce_used(nonce).await? {
             info!(version = "v2", event = "mint_skipped_already_relayed");
             return Ok(MintResult::AlreadyRelayed);
@@ -2012,16 +2032,6 @@ fn select_v2_attestation(messages: &[AttestationState<V2Attestation>]) -> V2Atte
     }
 
     V2AttestationOutcome::Empty
-}
-
-fn attested_nonce(message: &[u8]) -> Result<FixedBytes<32>> {
-    let parsed = crate::ParsedV2Message::parse(message)?;
-    // MessageTransmitterV2 reserves zero as used. Querying an event
-    // placeholder would report a successful relay even before attestation.
-    if parsed.header().has_placeholder_nonce() {
-        return Err(CctpError::PlaceholderNonce);
-    }
-    Ok(parsed.header().nonce())
 }
 
 #[cfg(test)]
@@ -3513,11 +3523,12 @@ mod tests {
             }
         }
 
-        #[tokio::test]
-        async fn truncated_burn_body_fails_before_rpc_even_with_a_valid_nonce() {
-            let (bridge, methods) = bridge(Scenario::MintSucceeds);
-            let message = &ATTESTED_MESSAGE[..crate::MessageHeader::SIZE];
-            for error in [
+        async fn rejected_before_rpc(message: &[u8], destination: NamedChain) -> [CctpError; 4] {
+            // Record both providers. A nonce lookup would falsely confirm receipt.
+            let (mut bridge, methods) = bridge(Scenario::AlreadyReceived);
+            bridge.destination_chain = destination;
+            bridge.source_provider = bridge.destination_provider.clone();
+            let errors = [
                 bridge.is_message_received(message).await.unwrap_err(),
                 bridge.wait_for_receive(message, None).await.unwrap_err(),
                 bridge
@@ -3528,28 +3539,68 @@ mod tests {
                     .mint(message.to_vec(), vec![0x22; 65], Address::ZERO)
                     .await
                     .unwrap_err(),
-            ] {
-                assert!(matches!(
-                    error,
-                    CctpError::InvalidV2Message(crate::ParseMessageError::BurnBodyTooShort {
-                        actual: 0
-                    })
-                ));
-            }
+            ];
             assert!(methods.lock().unwrap().is_empty());
+            errors
+        }
+
+        #[rstest]
+        #[case::base_message(NamedChain::Linea, DomainId::Linea, DomainId::Base)]
+        #[case::linea_message(NamedChain::Base, DomainId::Base, DomainId::Linea)]
+        #[tokio::test]
+        async fn wrong_destination_fails_before_any_rpc(
+            #[case] chain: NamedChain,
+            #[case] expected: DomainId,
+            #[case] actual: DomainId,
+        ) {
+            let mut message = ATTESTED_MESSAGE;
+            message[8..12].copy_from_slice(&actual.as_u32().to_be_bytes());
+            for error in rejected_before_rpc(&message, chain).await {
+                assert!(matches!(error, CctpError::DestinationDomainMismatch {
+                    expected: configured, actual: encoded
+                } if configured == expected && encoded == actual));
+            }
         }
 
         #[tokio::test]
-        async fn placeholder_nonce_cannot_report_a_successful_relay() {
-            let (bridge, methods) = bridge(Scenario::AlreadyReceived);
+        async fn truncated_burn_body_fails_before_rpc_even_with_a_valid_nonce() {
+            let message = &ATTESTED_MESSAGE[..crate::MessageHeader::SIZE];
+            for destination in [NamedChain::Linea, NamedChain::Base] {
+                for error in rejected_before_rpc(message, destination).await {
+                    assert!(matches!(
+                        error,
+                        CctpError::InvalidV2Message(crate::ParseMessageError::BurnBodyTooShort {
+                            actual: 0
+                        })
+                    ));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn placeholder_nonce_is_rejected_before_destination_mismatch() {
             let mut event = ATTESTED_MESSAGE;
             event[12..44].fill(0);
-            let err = bridge
-                .mint_if_needed(event.to_vec(), vec![0x22; 65], Address::ZERO)
+            for destination in [NamedChain::Linea, NamedChain::Base] {
+                for error in rejected_before_rpc(&event, destination).await {
+                    assert!(matches!(error, CctpError::PlaceholderNonce));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn matching_destination_allows_direct_mint_without_a_nonce_read() {
+            let (bridge, methods) = bridge(Scenario::MintSucceeds);
+            let hash = bridge
+                .mint(
+                    ATTESTED_MESSAGE.to_vec(),
+                    vec![0x22; 65],
+                    Address::repeat_byte(0xaa),
+                )
                 .await
-                .unwrap_err();
-            assert!(matches!(err, CctpError::PlaceholderNonce));
-            assert!(methods.lock().unwrap().is_empty());
+                .unwrap();
+            assert_eq!(hash, TxHash::repeat_byte(0x01));
+            assert_eq!(*methods.lock().unwrap(), ["eth_sendTransaction"]);
         }
 
         #[tokio::test]

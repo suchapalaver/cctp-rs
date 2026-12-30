@@ -685,9 +685,15 @@ implement that Stellar/Soroban flow.
 CCTP v2 is **permissionless** - anyone can relay a message once Circle's attestation is available. Third-party relayers (Synapse, LI.FI, etc.) actively monitor for burns and may complete transfers before your application does. This is a feature, not a bug!
 
 Pass the canonical burn message returned by `get_attestation` to all three
-patterns below. The bridge checks the attested nonce in the destination
-contract's `usedNonces` mapping. The source `MessageSent` event still contains
-a zero nonce, which the bridge rejects before making an RPC request.
+patterns below. Before RPC, `mint`, `mint_if_needed`, `is_message_received`
+and `wait_for_receive` parse the full message, reject the zero nonce from a
+source `MessageSent` event, then compare the header destination with the
+configured bridge destination. If you supply your own message, a mismatch
+returns `CctpError::DestinationDomainMismatch` with the expected and actual
+domains. A match alone cannot verify the RPC network or authenticate the
+attestation. Mainnet and testnet can share a domain ID.
+
+Receipt checks query the destination contract's `usedNonces` mapping.
 The destination must return one ABI word containing `0` (unused) or `1`
 (used). Other values stop receipt checks, polling and mint preflight with
 `CctpError::UnexpectedNonceStatus`. If a recheck after a failed submission

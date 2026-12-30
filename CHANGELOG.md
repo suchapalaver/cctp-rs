@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- V2 receipt and mint methods now reject messages addressed to another
+  destination before RPC. Callers supplying their own messages receive
+  `CctpError::DestinationDomainMismatch` with both domain IDs
+  ([#198](https://github.com/suchapalaver/cctp-rs/issues/198)).
 - V2 receipt checks accept only one ABI word containing 0 or 1. Other
   numeric statuses return `CctpError::UnexpectedNonceStatus` on bridge reads,
   polling and mint preflight. An invalid recheck preserves the original
