@@ -53,7 +53,9 @@
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
 
-          inherit nativeBuildInputs buildInputs;
+          inherit nativeBuildInputs;
+          # The nixpkgs Cargo setup hook requires a system AWS-LC for rustls.
+          buildInputs = buildInputs ++ [ pkgs.aws-lc ];
 
           # Skip tests that require network access
           doCheck = false;
