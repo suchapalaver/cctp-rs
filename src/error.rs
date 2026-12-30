@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::primitives::CctpTransferAsset;
+use crate::protocol::DomainId;
 use alloy_chains::NamedChain;
 use alloy_json_rpc::RpcError;
 use alloy_primitives::{TxHash, U256};
@@ -244,6 +245,15 @@ pub enum CctpError {
     /// A source-chain event still has the zero nonce reserved by the transmitter.
     #[error("CCTP v2 message has a placeholder nonce, use the attested message from Iris")]
     PlaceholderNonce,
+
+    /// The message targets a different CCTP domain than the bridge destination.
+    #[error("CCTP v2 message targets {actual}, expected bridge destination {expected}")]
+    DestinationDomainMismatch {
+        /// Domain configured on the bridge.
+        expected: DomainId,
+        /// Domain encoded in the message header.
+        actual: DomainId,
+    },
 
     /// The destination transmitter returned a value outside the V2 nonce status domain.
     #[error("unexpected CCTP v2 usedNonces status {status}, expected 0 or 1")]
