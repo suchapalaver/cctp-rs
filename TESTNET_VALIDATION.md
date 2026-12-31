@@ -8,7 +8,8 @@ Fast Transfer fees can reduce the amount received.
 ## Prepare a dedicated test wallet
 
 1. Copy `.env.example` to `.env`. Keep the file private. Set
-   `TESTNET_PRIVATE_KEY` to a test-only key and leave `EXECUTE_TRANSFER` unset.
+   `TESTNET_PRIVATE_KEY` to a test-only key, even for the balance check.
+   Keep `EXECUTE_TRANSFER` out of the file.
 2. Choose the route. The defaults are Arbitrum Sepolia to Base Sepolia.
    See [Live Testnet Testing](README.md#live-testnet-testing) for supported
    `SOURCE_CHAIN` and `DESTINATION_CHAIN` aliases and Fast source restrictions.
@@ -18,6 +19,22 @@ Fast Transfer fees can reduce the amount received.
 4. Obtain at least 1 USDC on the source from [Circle's faucet](https://faucet.circle.com/)
    and native gas tokens on both networks. The examples check for at least
    0.001 native token on each chain. Actual gas costs vary.
+
+### Optional overrides
+
+For each side of the route, the examples use the first configured endpoint
+in this order.
+
+1. `SOURCE_RPC_URL` or `DESTINATION_RPC_URL` for that side.
+2. A full URL for the selected chain in `ARBITRUM_SEPOLIA_RPC_URL`,
+   `BASE_SEPOLIA_RPC_URL`, `SEPOLIA_RPC_URL`, `OPTIMISM_SEPOLIA_RPC_URL`,
+   `AVALANCHE_FUJI_RPC_URL` or `POLYGON_AMOY_RPC_URL`.
+3. An Alchemy endpoint built from `TESTNET_API_KEY`.
+
+When switching routes, clear any full URLs that still point at the old route.
+Use `SOURCE_USDC_ADDRESS` or `DESTINATION_USDC_ADDRESS` only to override
+the built-in USDC address for a supported testnet. Verify the address before
+authorizing a transfer.
 
 ## Run one mode
 

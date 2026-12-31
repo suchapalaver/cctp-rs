@@ -31,8 +31,11 @@ This project adheres to the highest standards of professional conduct. Please be
 
 ### Prerequisites
 
-- Rust 1.75.0 or later
-- Git
+- Git and Rust. With rustup, the repository selects the development toolchain
+  from [rust-toolchain.toml](rust-toolchain.toml). The minimum Rust version for
+  library users is 1.94.1, as declared in [Cargo.toml](Cargo.toml).
+- If you use Nix, run `nix develop` in the checkout for the pinned Rust
+  toolchain, native build dependencies and Lean toolchain manager.
 
 ### Setup
 
@@ -41,11 +44,9 @@ This project adheres to the highest standards of professional conduct. Please be
 git clone https://github.com/your-username/cctp-rs.git
 cd cctp-rs
 
-# Install dependencies
-cargo build
-
-# Run tests to ensure everything works
-cargo test
+# Build and test without a wallet, API key or .env file
+cargo build --locked
+cargo test --locked --all-features
 ```
 
 ## Making Changes
