@@ -1311,10 +1311,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         message: &[u8],
         polling_config: Option<PollingConfig>,
     ) -> Result<()> {
-        let policy = match polling_config {
-            None => ReceiptPolling::Default,
-            Some(config) => ReceiptPolling::Custom(config),
-        };
+        let policy = polling_config.map_or(ReceiptPolling::Default, ReceiptPolling::Custom);
         self.wait_for_receive_with_policy(message, policy).await
     }
 
@@ -1334,9 +1331,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// # Arguments
     ///
     /// * `message` - The canonical message bytes (from [`Self::get_attestation`])
-    /// * `policy` - [`ReceiptPolling::Default`] allows 60 reads at five-second
-    ///   intervals on every destination, for both Standard and Fast transfers.
-    ///   Use [`ReceiptPolling::resolve`] to show the schedule before waiting.
+    /// * `policy` - Use [`ReceiptPolling::resolve`] to show the schedule before waiting.
     ///
     /// # Returns
     ///
@@ -3283,6 +3278,7 @@ mod tests {
         use alloy_rpc_client::RpcClient;
         use alloy_rpc_types::TransactionRequest;
         use alloy_sol_types::SolCall;
+        use alloy_transport::mock::Asserter;
         use serde_json::value::to_raw_value;
         use std::num::{NonZeroU32, NonZeroU64};
         use std::sync::{Arc, Mutex};
@@ -3295,9 +3291,12 @@ mod tests {
             "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
         );
 
-        #[derive(Clone, Copy)]
+        #[derive(Clone, Copy, Debug)]
         enum Scenario {
             AlreadyReceived,
+            ReceivedAfterFirstRead,
+            NeverReceived,
+            ReceiptFails,
             DelayedReceipt,
             ReceiptStalls,
             InvalidPreflight(U256),
@@ -3312,10 +3311,13 @@ mod tests {
             MintFails,
         }
 
+        type RecordedMethods = Arc<Mutex<Vec<String>>>;
+        type MockBridge = CctpV2<alloy_provider::RootProvider<Ethereum>>;
+
         #[derive(Clone)]
         struct LifecycleTransport {
             scenario: Scenario,
-            methods: Arc<Mutex<Vec<String>>>,
+            methods: RecordedMethods,
         }
 
         impl LifecycleTransport {
@@ -3348,11 +3350,11 @@ mod tests {
                     };
                     let id = req.id().clone();
                     let method = req.method();
-                    let after_send = {
+                    let (after_send, call_number) = {
                         let mut methods = methods.lock().expect("captured-method mutex");
                         let sent = methods.last().is_some_and(|m| m == "eth_sendTransaction");
                         methods.push(method.to_owned());
-                        sent
+                        (sent, methods.len())
                     };
 
                     if method == "eth_sendTransaction" {
@@ -3388,7 +3390,10 @@ mod tests {
                                 (Scenario::ReceiptStalls, _) | (Scenario::RecheckStalls, true) => {
                                     return std::future::pending().await
                                 }
-                                (Scenario::RecheckFails, true) => {
+                                (Scenario::ReceivedAfterFirstRead, _) if call_number > 1 => {
+                                    U256::ONE
+                                }
+                                (Scenario::ReceiptFails, _) | (Scenario::RecheckFails, true) => {
                                     return Err(RpcError::local_usage_str("receipt check failed"));
                                 }
                                 (Scenario::InvalidPreflight(status), false)
@@ -3432,6 +3437,9 @@ mod tests {
                                 data: None,
                             }),
                             Scenario::AlreadyReceived
+                            | Scenario::ReceivedAfterFirstRead
+                            | Scenario::NeverReceived
+                            | Scenario::ReceiptFails
                             | Scenario::DelayedReceipt
                             | Scenario::ReceiptStalls
                             | Scenario::InvalidPreflight(_) => {
@@ -3446,12 +3454,23 @@ mod tests {
             }
         }
 
-        fn bridge(
+        fn bridge(scenario: Scenario) -> (MockBridge, RecordedMethods) {
+            bridge_on_route(
+                scenario,
+                NamedChain::Mainnet,
+                NamedChain::Linea,
+                TransferMode::Standard,
+                Asserter::new(),
+            )
+        }
+
+        fn bridge_on_route(
             scenario: Scenario,
-        ) -> (
-            CctpV2<alloy_provider::RootProvider<Ethereum>>,
-            Arc<Mutex<Vec<String>>>,
-        ) {
+            source_chain: NamedChain,
+            destination_chain: NamedChain,
+            mode: TransferMode,
+            source_rpc: Asserter,
+        ) -> (MockBridge, RecordedMethods) {
             let transport = LifecycleTransport::new(scenario);
             let methods = transport.methods.clone();
             let destination = ProviderBuilder::new()
@@ -3459,10 +3478,11 @@ mod tests {
                 .connect_client(RpcClient::new(transport, true));
             let source = ProviderBuilder::new()
                 .disable_recommended_fillers()
-                .connect_mocked_client(Default::default());
+                .connect_mocked_client(source_rpc);
             let bridge = CctpV2::builder()
-                .source_chain(NamedChain::Mainnet)
-                .destination_chain(NamedChain::Linea)
+                .source_chain(source_chain)
+                .destination_chain(destination_chain)
+                .transfer_mode(mode)
                 .source_provider(source)
                 .destination_provider(destination)
                 .recipient(Address::ZERO)
@@ -3504,27 +3524,84 @@ mod tests {
             assert_eq!(*methods.lock().unwrap(), ["eth_call", "eth_call"]);
         }
 
-        #[rstest]
-        #[case::receipt_default(None, 60, 300)]
-        #[case::attestation_default(Some(PollingConfig::default()), 30, 1_800)]
-        #[case::explicit(Some(PollingConfig::try_new(2, 7).unwrap()), 2, 14)]
-        #[tokio::test(start_paused = true)]
-        async fn optional_receipt_config_preserves_explicit_values(
-            #[case] config: Option<PollingConfig>,
-            #[case] expected_reads: usize,
-            #[case] seconds: u64,
-        ) {
-            let (bridge, methods) = bridge(Scenario::MintSucceeds);
+        async fn check_receipt_wait(
+            wait: impl std::future::Future<Output = Result<()>>,
+            methods: RecordedMethods,
+            reads: usize,
+            seconds: u64,
+        ) -> Result<()> {
             let start = tokio::time::Instant::now();
-            let result = tokio::time::timeout(
-                Duration::from_secs(seconds + 1),
-                bridge.wait_for_receive(&ATTESTED_MESSAGE, config),
-            )
-            .await
-            .expect("the optional API must honor the chosen schedule");
-            assert!(matches!(result, Err(CctpError::ReceiveTimeout)));
+            let result = tokio::time::timeout(Duration::from_secs(seconds + 1), wait)
+                .await
+                .expect("receipt wait exceeded the expected schedule");
             assert_eq!(start.elapsed(), Duration::from_secs(seconds));
-            assert_eq!(*methods.lock().unwrap(), vec!["eth_call"; expected_reads]);
+            assert_eq!(*methods.lock().unwrap(), vec!["eth_call"; reads]);
+            result
+        }
+
+        #[rstest]
+        #[case::hyperevm_to_ethereum(
+            NamedChain::Hyperliquid,
+            NamedChain::Mainnet,
+            TransferMode::Standard
+        )]
+        #[case::base_to_ethereum(NamedChain::Base, NamedChain::Mainnet, TransferMode::Fast { max_fee: U256::ONE })]
+        #[case::ethereum_to_linea(NamedChain::Mainnet, NamedChain::Linea, TransferMode::Standard)]
+        #[case::ethereum_to_arc(NamedChain::Mainnet, NamedChain::Arc, TransferMode::Standard)]
+        #[case::ethereum_to_base(NamedChain::Mainnet, NamedChain::Base, TransferMode::Fast { max_fee: U256::ONE })]
+        #[tokio::test(start_paused = true)]
+        async fn receipt_defaults_are_independent_of_finality(
+            #[case] source: NamedChain,
+            #[case] destination: NamedChain,
+            #[case] mode: TransferMode,
+            #[values(
+                Scenario::AlreadyReceived,
+                Scenario::ReceivedAfterFirstRead,
+                Scenario::NeverReceived,
+                Scenario::ReceiptFails
+            )]
+            scenario: Scenario,
+        ) {
+            let source_rpc = Asserter::new();
+            let (bridge, methods) =
+                bridge_on_route(scenario, source, destination, mode, source_rpc.clone());
+
+            let mut message = ATTESTED_MESSAGE;
+            let domain =
+                |chain: NamedChain| chain.cctp_v2_domain_id().unwrap().as_u32().to_be_bytes();
+            message[4..8].copy_from_slice(&domain(source));
+            message[8..12].copy_from_slice(&domain(destination));
+            let finality = bridge
+                .transfer_mode
+                .finality_threshold()
+                .as_u32()
+                .to_be_bytes();
+            message[140..144].copy_from_slice(&finality);
+            message[144..148].copy_from_slice(&finality);
+
+            let wait = bridge.wait_for_receive_with_policy(&message, ReceiptPolling::Default);
+            match scenario {
+                Scenario::AlreadyReceived => check_receipt_wait(wait, methods, 1, 0).await.unwrap(),
+                Scenario::ReceivedAfterFirstRead => {
+                    check_receipt_wait(wait, methods, 2, 5).await.unwrap()
+                }
+                Scenario::NeverReceived => assert!(matches!(
+                    check_receipt_wait(wait, methods, 60, 300).await,
+                    Err(CctpError::ReceiveTimeout)
+                )),
+                Scenario::ReceiptFails => assert!(matches!(
+                    check_receipt_wait(wait, methods, 1, 0).await,
+                    Err(CctpError::Contract(_))
+                )),
+                _ => unreachable!("only receipt cases are parameterized"),
+            }
+            assert!(source_rpc.requests().is_empty());
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum WaitApi {
+            Named,
+            Optional,
         }
 
         #[rstest]
@@ -3532,43 +3609,44 @@ mod tests {
         #[case::attempts_only(ReceiptPolling::MaxAttempts(NonZeroU32::new(1).unwrap()), 1, 5)]
         #[case::interval_only(ReceiptPolling::IntervalSecs(NonZeroU64::new(7).unwrap()), 60, 420)]
         #[case::both(ReceiptPolling::Custom(PollingConfig::try_new(3, 1).unwrap()), 3, 3)]
+        #[case::attestation_preset(ReceiptPolling::Custom(PollingConfig::default()), 30, 1_800)]
         #[case::legacy_ethereum(ReceiptPolling::Custom(PollingConfig::try_new(60, 1_140).unwrap()), 60, 68_400)]
         #[tokio::test(start_paused = true)]
         async fn returns_receive_timeout_when_polling_exhausts(
             #[case] policy: ReceiptPolling,
             #[case] expected_reads: usize,
-            #[case] expected_sleep_secs: u64,
+            #[case] seconds: u64,
+            #[values(WaitApi::Named, WaitApi::Optional)] api: WaitApi,
         ) {
-            let (bridge, methods) = bridge(Scenario::MintSucceeds);
-            let start = tokio::time::Instant::now();
-            assert_eq!(policy.resolve().total_timeout_secs(), expected_sleep_secs);
-            let err = tokio::time::timeout(
-                Duration::from_secs(expected_sleep_secs + 1),
-                bridge.wait_for_receive_with_policy(&ATTESTED_MESSAGE, policy),
-            )
-            .await
-            .expect("immediate unused replies must exhaust the resolved policy")
-            .unwrap_err();
-            assert!(matches!(err, CctpError::ReceiveTimeout));
+            let (bridge, methods) = bridge(Scenario::NeverReceived);
+            let config = policy.resolve();
+            assert_eq!(config.total_timeout_secs(), seconds);
+            let wait = async {
+                match api {
+                    WaitApi::Named => {
+                        bridge
+                            .wait_for_receive_with_policy(&ATTESTED_MESSAGE, policy)
+                            .await
+                    }
+                    WaitApi::Optional => {
+                        let explicit = (policy != ReceiptPolling::Default).then_some(config);
+                        bridge.wait_for_receive(&ATTESTED_MESSAGE, explicit).await
+                    }
+                }
+            };
             // v9 sleeps after every unused reply, including the last one.
-            assert_eq!(start.elapsed(), Duration::from_secs(expected_sleep_secs));
-            assert_eq!(*methods.lock().unwrap(), vec!["eth_call"; expected_reads]);
+            let result = check_receipt_wait(wait, methods, expected_reads, seconds).await;
+            assert!(matches!(result, Err(CctpError::ReceiveTimeout)));
         }
 
         #[tokio::test(start_paused = true)]
         async fn receipt_can_arrive_after_the_interval_budget() {
             let (bridge, methods) = bridge(Scenario::DelayedReceipt);
             let config = PollingConfig::try_new(1, 1).unwrap();
-            let start = tokio::time::Instant::now();
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                bridge.wait_for_receive(&ATTESTED_MESSAGE, Some(config)),
-            )
-            .await
-            .expect("the caller allows three seconds")
-            .expect("the first read succeeds after two seconds");
-            assert_eq!(start.elapsed(), Duration::from_secs(2));
-            assert_eq!(*methods.lock().unwrap(), ["eth_call"]);
+            let wait = bridge.wait_for_receive(&ATTESTED_MESSAGE, Some(config));
+            check_receipt_wait(wait, methods, 1, 2)
+                .await
+                .expect("the first read succeeds after two seconds");
         }
 
         #[tokio::test(start_paused = true)]

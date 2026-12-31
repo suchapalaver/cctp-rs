@@ -132,9 +132,9 @@ pub enum ReceiptPolling {
     /// Check up to 60 times and sleep five seconds after each unused reply.
     #[default]
     Default,
-    /// Override the attempt count and keep the five-second interval.
+    /// Override only the attempt count.
     MaxAttempts(NonZeroU32),
-    /// Override the interval in seconds and keep the 60-attempt limit.
+    /// Override only the interval in seconds.
     IntervalSecs(NonZeroU64),
     /// Use both values from an explicit, validated configuration.
     Custom(PollingConfig),
