@@ -16,7 +16,7 @@
 //! | Bridge USDC or asset-modeled EURC (recommended)     | [`CctpV2Bridge`]                    |
 //! | Bridge USDC on a v1-only legacy chain               | [`Cctp`]                            |
 //! | Self-relay safely against permissionless relayers   | [`CctpV2Bridge::mint_if_needed`]    |
-//! | Wait for any relayer (cheapest happy path)          | [`CctpV2Bridge::wait_for_receive`]  |
+//! | Wait for any relayer (cheapest happy path)          | [`CctpV2Bridge::wait_for_receive_with_policy`] |
 //! | Inspect a v2 message as serializable JSON           | [`ParsedV2MessageSummary`]          |
 //! | Look up chain config without a provider             | [`CctpV1`] / [`CctpV2`] traits      |
 //! | Drive contracts directly                            | [`TokenMessengerV2Contract`] etc.   |
@@ -156,7 +156,7 @@ mod provider;
 // Public API - minimal surface for 1.0.0 stability
 pub use bridge::{
     batch_token_state, Cctp, CctpBridge, CctpV2 as CctpV2Bridge, MintResult, PollingConfig,
-    TokenState, TransferMode,
+    ReceiptPolling, TokenState, TransferMode,
 };
 pub use chain::addresses::{
     ARBITRUM_SEPOLIA_USDC_ADDRESS, ARBITRUM_USDC_ADDRESS, AVALANCHE_FUJI_USDC_ADDRESS,

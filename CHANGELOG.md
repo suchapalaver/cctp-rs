@@ -7,13 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- V2 `wait_for_receive(&message, None)` now checks up to 60 times at
+  five-second intervals on every route, independent of attestation timing.
+  Standard transfers to Ethereum now schedule up to five minutes of sleeps
+  instead of 19 hours. Applications that self-relay on timeout may sign and
+  pay destination gas sooner. Explicit configurations retain their timing.
+  Use `wait_for_receive_with_policy` with `ReceiptPolling` to name the policy
+  and `resolve()` to inspect it. See the [migration notes](README.md#destination-receipt-polling)
+  ([#203](https://github.com/suchapalaver/cctp-rs/issues/203)).
+
 ### Fixed
 
 - Clarified that `PollingConfig::total_timeout_secs()` measures the configured
   intervals. V1 and V2 attestation timeout traces now report actual elapsed
   time separately from that budget. The funded testnet examples stop waiting
-  for destination receipt after six minutes, even if a read stalls. SDK retry
-  behavior is unchanged ([#200](https://github.com/suchapalaver/cctp-rs/issues/200)).
+  for destination receipt after six minutes, even if a read stalls
+  ([#200](https://github.com/suchapalaver/cctp-rs/issues/200)).
 
 ## [9.0.2] - 2026-12-31
 

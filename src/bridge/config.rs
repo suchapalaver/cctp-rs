@@ -113,6 +113,58 @@ impl Default for PollingConfig {
     }
 }
 
+/// Select how [`crate::CctpV2Bridge::wait_for_receive_with_policy`] polls the
+/// destination once Iris has attested a message. Standard and Fast transfers
+/// share the same defaults on all routes.
+///
+/// ```
+/// use cctp_rs::ReceiptPolling;
+/// use std::num::NonZeroU32;
+///
+/// let policy = ReceiptPolling::MaxAttempts(NonZeroU32::new(3).unwrap());
+/// let schedule = policy.resolve();
+/// assert_eq!(schedule.poll_interval_secs(), 5);
+/// assert_eq!(schedule.total_timeout_secs(), 15);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReceiptPolling {
+    /// Check up to 60 times and sleep five seconds after each unused reply.
+    #[default]
+    Default,
+    /// Override only the attempt count.
+    MaxAttempts(NonZeroU32),
+    /// Override only the interval in seconds.
+    IntervalSecs(NonZeroU64),
+    /// Use both values from an explicit, validated configuration.
+    Custom(PollingConfig),
+}
+
+impl ReceiptPolling {
+    /// Return the schedule used by the bridge, for example to display it
+    /// before starting a wait. The interval budget includes the last sleep
+    /// and excludes RPC time.
+    #[must_use]
+    pub const fn resolve(self) -> PollingConfig {
+        const DEFAULTS: PollingConfig = PollingConfig {
+            max_attempts: NonZeroU32::new(60).expect("positive receipt attempt count"),
+            poll_interval_secs: NonZeroU64::new(5).expect("positive receipt interval"),
+        };
+        match self {
+            Self::Default => DEFAULTS,
+            Self::MaxAttempts(max_attempts) => PollingConfig {
+                max_attempts,
+                ..DEFAULTS
+            },
+            Self::IntervalSecs(poll_interval_secs) => PollingConfig {
+                poll_interval_secs,
+                ..DEFAULTS
+            },
+            Self::Custom(config) => config,
+        }
+    }
+}
+
 impl PollingConfig {
     /// Creates a polling configuration optimized for CCTP v2 fast transfers.
     ///

@@ -284,7 +284,7 @@ message returned by Iris. The on-chain V2 message has a zeroed nonce.
 use alloy_chains::NamedChain;
 use alloy_primitives::{Address, TxHash};
 use alloy_provider::Provider;
-use cctp_rs::{CctpError, CctpV2Bridge, CctpV2Route, PollingConfig, TransferMode};
+use cctp_rs::{CctpError, CctpV2Bridge, CctpV2Route, PollingConfig, ReceiptPolling, TransferMode};
 
 async fn wait_for_standard_transfer<P: Provider + Clone>(
     source: P,
@@ -303,7 +303,7 @@ async fn wait_for_standard_transfer<P: Provider + Clone>(
     let (message, _) = bridge
         .get_attestation(burn_tx_hash, PollingConfig::default())
         .await?;
-    bridge.wait_for_receive(&message, None).await?;
+    bridge.wait_for_receive_with_policy(&message, ReceiptPolling::Default).await?;
     Ok(())
 }
 ```
@@ -583,18 +583,56 @@ let (message, attestation) = v2_bridge.get_attestation(
     PollingConfig::try_new(60, 10)?,
 ).await?;
 
-// Bound receipt observation, including all reads and sleeps.
-let config = PollingConfig::try_new(60, 5)?;
-let wait = v2_bridge.wait_for_receive(&message, Some(config));
+// Show the same policy you pass to the bridge.
+let policy = cctp_rs::ReceiptPolling::Default;
+let config = policy.resolve();
+println!(
+    "{} receipt checks every {}s, up to {}s of scheduled sleeps",
+    config.max_attempts(), config.poll_interval_secs(), config.total_timeout_secs(),
+);
+let wait = v2_bridge.wait_for_receive_with_policy(&message, policy);
 tokio::time::timeout(std::time::Duration::from_secs(360), wait).await??;
 ```
 
-The first receipt check runs immediately. Each unused reply adds a sleep,
-including the last. In this example the first `?` propagates Tokio's
+#### Destination receipt polling
+
+`ReceiptPolling::Default` checks immediately, then sleeps five
+seconds after each unused reply, including the last. Standard and Fast
+transfers use the same 60-check limit. This schedules up to five minutes of
+sleeps and at most 60 destination reads per wait. RPC time is additional.
+An RPC error stops the wait immediately.
+
+Use `wait_for_receive_with_policy` to name the schedule at the call site.
+Call `policy.resolve()` to inspect the effective `PollingConfig`.
+
+| Receipt policy | Attempts | Interval |
+|---|---|---|
+| `ReceiptPolling::Default` | 60 | 5 seconds |
+| `ReceiptPolling::MaxAttempts(count)` | `count` (`NonZeroU32`) | 5 seconds |
+| `ReceiptPolling::IntervalSecs(seconds)` | 60 | `seconds` (`NonZeroU64`) |
+| `ReceiptPolling::Custom(config)` | From `config` | From `config` |
+
+The existing `wait_for_receive(&message, None)` uses `ReceiptPolling::Default`.
+`Some(config)` uses `ReceiptPolling::Custom(config)`. In particular,
+`Some(PollingConfig::default())` requests the attestation preset of 30
+attempts at 60-second intervals.
+
+In the example above the first `?` on the timeout call propagates Tokio's
 `Elapsed` if the six-minute deadline expires. The second propagates SDK
 errors, including `CctpError::ReceiveTimeout` after 60 unused replies and
-their sleeps. Either timeout leaves the outcome uncertain. Check the
-original message again before taking any recovery action. Never repeat
+their sleeps. Either timeout leaves the outcome uncertain.
+
+**Upgrading from 9.0.2 or earlier.** The old default used destination
+confirmation estimates, so Standard transfers to Ethereum could sleep for
+19 hours. The new cadence increases RPC frequency on slow routes and
+reduces it on routes that previously polled every second. Explicit
+configurations keep their timing. To retain the old Standard Ethereum
+schedule, pass `Some(PollingConfig::try_new(60, 1_140)?)`.
+
+If your application self-relays after a timeout, review when it asks
+for a signature or spends destination gas. That can happen much sooner.
+Waiting is read-only. Recheck receipt for the original message before
+recovery and use `mint_if_needed` for an authorized self-relay. Never repeat
 the burn because a receipt check timed out.
 
 ### Chain Configuration
@@ -725,7 +763,7 @@ use `PollingConfig::default()` when fetching the attestation.
 ```rust
 use alloy_primitives::TxHash;
 use alloy_provider::Provider;
-use cctp_rs::{CctpError, CctpV2Bridge, PollingConfig};
+use cctp_rs::{CctpError, CctpV2Bridge, PollingConfig, ReceiptPolling};
 
 async fn wait_for_transfer<P: Provider + Clone>(
     bridge: &CctpV2Bridge<P>,
@@ -737,7 +775,7 @@ async fn wait_for_transfer<P: Provider + Clone>(
     ).await?;
 
     // Wait for completion (by relayer or self)
-    bridge.wait_for_receive(&message, None).await?;
+    bridge.wait_for_receive_with_policy(&message, ReceiptPolling::Default).await?;
     println!("Transfer complete!");
     Ok(())
 }
