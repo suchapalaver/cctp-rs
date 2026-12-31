@@ -129,13 +129,10 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      - name: Check RustSec findings
+        uses: ./.github/actions/rustsec
         with:
-          tool: cargo-audit
-
-      - name: Run security audit
-        run: cargo audit --deny unsound
+          mode: ci
 
   docs:
     name: Documentation

@@ -322,6 +322,29 @@ above.
    fixtures, and run `tests/lean_model_correspondence.rs`; correspondence fails
    until the Rust and Lean tables agree — see `verification/README.md`.
 
+## Dependency audits and releases
+
+- Run `cargo audit` from the checkout being reviewed. When comparing other
+  lockfiles, use an empty working directory and absolute `--file` paths.
+  Check the JSON report's `settings.ignore`. The working directory selects
+  the audit configuration, even when the lockfile is elsewhere.
+- CI reports all findings. The known vulnerability in
+  `crypto-bigint 0.5.5` ([#96](https://github.com/suchapalaver/cctp-rs/issues/96))
+  remains visible. Track [Alloy #4445](https://github.com/alloy-rs/alloy/issues/4445)
+  and verify the released signing graph before retiring the exception.
+  A passing regression check does not mean a clean audit.
+  `paste 1.0.15` remains a build dependency through `syn-solidity` (#57).
+  `chrono` (#162) and `derivative` must remain absent from the all-target,
+  all-feature dependency tree. Review the raw report before any release.
+- Manual release runs are dry runs. A tag push blocks publication while
+  RUSTSEC-2026-0387 remains, unless a maintainer explicitly accepts it for
+  that tag and commit. Record the rationale in the release PR. Only after
+  that decision may the maintainer set the repository variable
+  `RUSTSEC_2026_0387_ACCEPTED_RELEASE` to `refs/tags/vX.Y.Z@<full commit SHA>`.
+  Remove the value after the release. New vulnerabilities always block.
+  The CLI pins the shared action to a reviewed SDK commit. Advance that pin
+  when changing policy.
+
 ## Security and configuration
 
 Never commit private keys or API keys. Copy `.env.example` to `.env` for
