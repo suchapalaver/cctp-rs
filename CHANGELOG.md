@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.1.0] - 2026-12-31
+
 ### Changed
 
 - V2 `wait_for_receive(&message, None)` now checks up to 60 times at
