@@ -52,9 +52,11 @@ pub const TRANSFER_FEES_PATH_V2_PREFIX: &str = "/v2/burn/";
 /// `/v2/fastBurn/USDC/allowance`
 pub const FAST_TRANSFER_ALLOWANCE_PATH_V2: &str = "/v2/fastBurn/USDC/allowance";
 
-/// Configuration for attestation polling behavior.
+/// Attempt count and interval for attestation and destination receipt polling.
 ///
-/// Controls how the bridge polls Circle's Iris API for attestation availability.
+/// The first request starts immediately. Each attempt can spend additional time
+/// waiting for Iris or the destination provider. For an elapsed deadline, wrap
+/// the polling future in [`tokio::time::timeout`].
 /// Use [`Self::try_new`] or the fallible builder methods to customize, or use
 /// preset configurations for common scenarios. Attempt counts and polling
 /// intervals are nonzero by construction, including after deserialization.
@@ -105,8 +107,7 @@ impl Default for PollingConfig {
     /// - `max_attempts`: 30
     /// - `poll_interval_secs`: 60 (1 minute)
     ///
-    /// This results in a maximum wait time of ~30 minutes, which accommodates
-    /// the typical 13-19 minute attestation time for v1 transfers.
+    /// This gives a nominal interval budget of 30 minutes.
     fn default() -> Self {
         Self::try_new(30, 60).expect("default polling values are nonzero")
     }
@@ -172,7 +173,7 @@ impl PollingConfig {
     ///
     /// # Arguments
     ///
-    /// * `attempts` - Maximum number of times to poll the attestation API
+    /// * `attempts` - Maximum number of Iris requests or destination reads
     ///
     /// # Example
     ///
@@ -214,11 +215,13 @@ impl PollingConfig {
         Self::try_new(self.max_attempts(), secs)
     }
 
-    /// Returns the total maximum wait time in seconds.
+    /// Returns the nominal interval budget in seconds.
     ///
     /// Computed as `max_attempts * poll_interval_secs` with saturating
     /// arithmetic, so pathological large values clamp to [`u64::MAX`] instead
-    /// of overflowing.
+    /// of overflowing. The calculation excludes request time. Both Iris polling
+    /// loops substitute a five-minute delay for the interval on HTTP 429.
+    /// A destination RPC may remain pending past this budget.
     ///
     /// # Example
     ///

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Clarified that `PollingConfig::total_timeout_secs()` measures the configured
+  intervals. V1 and V2 attestation timeout traces now report actual elapsed
+  time separately from that budget. The funded testnet examples stop waiting
+  for destination receipt after six minutes, even if a read stalls. SDK retry
+  behavior is unchanged ([#200](https://github.com/suchapalaver/cctp-rs/issues/200)).
+
 ## [9.0.2] - 2026-12-31
 
 ### Fixed

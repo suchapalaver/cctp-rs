@@ -25,6 +25,8 @@ use url::Url;
 
 const FAST_FEE_BUFFER_PERCENT: u32 = 20;
 const RECEIVE_ATTEMPTS: u32 = 60;
+// Five minutes of scheduled sleeps plus one minute for all destination reads.
+const RECEIPT_TIMEOUT: Duration = Duration::from_secs(360);
 
 pub async fn run(finality: FinalityThreshold) -> ExitCode {
     match validate(finality).await {
@@ -236,7 +238,7 @@ async fn relay_and_confirm<P: Provider + Clone>(
     message: Vec<u8>,
     attestation: AttestationBytes,
     owner: Address,
-) -> Result<(), CctpError> {
+) -> Result<(), FundedV2Error> {
     match bridge
         .mint_if_needed(message.clone(), attestation, owner)
         .await?
@@ -249,9 +251,12 @@ async fn relay_and_confirm<P: Provider + Clone>(
     }
     // A submission hash alone does not establish that the message was received.
     println!("Waiting for the destination to confirm receipt");
-    bridge
-        .wait_for_receive(&message, Some(PollingConfig::try_new(RECEIVE_ATTEMPTS, 5)?))
+    let config = PollingConfig::try_new(RECEIVE_ATTEMPTS, 5)?;
+    let wait = bridge.wait_for_receive(&message, Some(config));
+    tokio::time::timeout(RECEIPT_TIMEOUT, wait)
         .await
+        .map_err(|_| FundedV2Error::ReceiptDeadline)??;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -259,6 +264,7 @@ mod tests {
     use super::*;
     use alloy_transport::mock::Asserter;
     use rstest::rstest;
+    use tower::Service;
 
     include!("../../tests/fixtures/attested_v2.rs");
 
@@ -317,12 +323,14 @@ mod tests {
         AlreadyReceived,
         Submitted,
         Unconfirmed,
+        Stalled,
     }
 
     #[rstest]
     #[case::submitted_then_received(Relay::Submitted)]
     #[case::prior_relay(Relay::AlreadyReceived)]
     #[case::submitted_but_never_received(Relay::Unconfirmed)]
+    #[case::submitted_then_stalled(Relay::Stalled)]
     #[tokio::test(start_paused = true)]
     async fn destination_must_report_receipt(#[case] scenario: Relay) {
         let rpc = Asserter::new();
@@ -335,7 +343,7 @@ mod tests {
             rpc.push_success(&TxHash::repeat_byte(0x22));
         }
         match scenario {
-            Relay::AlreadyReceived => rpc.push_success(&used),
+            Relay::AlreadyReceived | Relay::Stalled => rpc.push_success(&used),
             Relay::Submitted => {
                 rpc.push_success(&unused);
                 rpc.push_success(&used);
@@ -346,9 +354,23 @@ mod tests {
                 }
             }
         }
+        let mut mock = alloy_transport::mock::MockTransport::new(rpc.clone());
+        let stall = matches!(scenario, Relay::Stalled);
+        let transport = tower::service_fn(move |req| -> alloy_transport::TransportFut<'static> {
+            // Let the preflight and submission finish, then withhold the receipt.
+            let withhold = stall && mock.requests().len() == 2;
+            let response = mock.call(req);
+            if !withhold {
+                return response;
+            }
+            Box::pin(async move {
+                response.await?;
+                std::future::pending().await
+            })
+        });
         let provider = ProviderBuilder::new()
             .disable_recommended_fillers()
-            .connect_mocked_client(rpc.clone());
+            .connect_client(alloy_rpc_client::RpcClient::new(transport, true));
         let bridge = CctpV2Bridge::builder()
             .source_chain(NamedChain::Sepolia)
             .destination_chain(NamedChain::LineaSepolia)
@@ -357,15 +379,31 @@ mod tests {
             .recipient(Address::ZERO)
             .build();
 
-        let result = relay_and_confirm(
+        let start = tokio::time::Instant::now();
+        let relay = relay_and_confirm(
             &bridge,
             ATTESTED_MESSAGE.to_vec(),
             vec![0x33; 65],
             Address::ZERO,
-        )
-        .await;
+        );
+        let result = tokio::time::timeout(Duration::from_secs(361), relay)
+            .await
+            .expect("the example must bound a stalled receipt read");
         match scenario {
-            Relay::Unconfirmed => assert!(matches!(result, Err(CctpError::ReceiveTimeout))),
+            Relay::Stalled => {
+                assert!(matches!(result, Err(FundedV2Error::ReceiptDeadline)));
+                assert_eq!(start.elapsed(), Duration::from_secs(360));
+                let requests = rpc.requests();
+                let methods: Vec<_> = requests.iter().map(|req| req.method()).collect();
+                assert_eq!(methods, ["eth_call", "eth_sendTransaction", "eth_call"]);
+            }
+            Relay::Unconfirmed => {
+                assert!(matches!(
+                    result,
+                    Err(FundedV2Error::Cctp(CctpError::ReceiveTimeout))
+                ));
+                assert_eq!(start.elapsed(), Duration::from_secs(300));
+            }
             Relay::AlreadyReceived | Relay::Submitted => result.unwrap(),
         }
         assert!(rpc.read_q().is_empty());
