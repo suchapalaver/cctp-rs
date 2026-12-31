@@ -43,7 +43,7 @@ pub enum MintResult {
 
 use super::bridge_trait::CctpBridge;
 use super::config::{
-    iris_api_url, PollingConfig, FAST_TRANSFER_ALLOWANCE_PATH_V2, MESSAGES_PATH_V2,
+    iris_api_url, PollingConfig, ReceiptPolling, FAST_TRANSFER_ALLOWANCE_PATH_V2, MESSAGES_PATH_V2,
     TRANSFER_FEES_PATH_V2_PREFIX,
 };
 use crate::contracts::erc20::Erc20Contract;
@@ -1297,6 +1297,27 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         Ok(message_transmitter.read_nonce(nonce.into()).await?)
     }
 
+    /// Wait for receipt using an optional configuration.
+    ///
+    /// `None` selects [`ReceiptPolling::Default`], which checks immediately and
+    /// allows 60 reads at five-second intervals. `Some(config)` uses both values
+    /// exactly as supplied. In particular, `Some(PollingConfig::default())`
+    /// selects 30 attempts at 60-second intervals.
+    ///
+    /// See [`Self::wait_for_receive_with_policy`] for named policies, message
+    /// validation, errors and how to bound the wait.
+    pub async fn wait_for_receive(
+        &self,
+        message: &[u8],
+        polling_config: Option<PollingConfig>,
+    ) -> Result<()> {
+        let policy = match polling_config {
+            None => ReceiptPolling::Default,
+            Some(config) => ReceiptPolling::Custom(config),
+        };
+        self.wait_for_receive_with_policy(message, policy).await
+    }
+
     /// Wait until a message has been received on the destination chain
     ///
     /// Polls the destination chain until the message is processed, regardless
@@ -1313,10 +1334,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// # Arguments
     ///
     /// * `message` - The canonical message bytes (from [`Self::get_attestation`])
-    /// * `polling_config` - With `None`, both Standard and Fast transfers use
-    ///   up to 60 reads at five-second intervals on every destination. Use
-    ///   [`PollingConfig::try_for_receipt`] to resolve partial overrides.
-    ///   An explicit configuration sets both values as supplied.
+    /// * `policy` - [`ReceiptPolling::Default`] allows 60 reads at five-second
+    ///   intervals on every destination, for both Standard and Fast transfers.
+    ///   Use [`ReceiptPolling::resolve`] to show the schedule before waiting.
     ///
     /// # Returns
     ///
@@ -1329,30 +1349,26 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// ```no_run
     /// use alloy_provider::Provider;
-    /// use cctp_rs::{CctpV2Bridge, PollingConfig};
+    /// use cctp_rs::{CctpV2Bridge, ReceiptPolling};
     /// use std::time::Duration;
     ///
     /// async fn observe<P: Provider + Clone>(
     ///     bridge: &CctpV2Bridge<P>,
     ///     message: &[u8],
     /// ) -> Result<(), Box<dyn std::error::Error>> {
-    ///     let polling = PollingConfig::try_for_receipt(None, None)?;
-    ///     let wait = bridge.wait_for_receive(message, Some(polling));
+    ///     let wait = bridge.wait_for_receive_with_policy(message, ReceiptPolling::Default);
     ///     // The outer error is Tokio's Elapsed. The inner error is CctpError.
     ///     tokio::time::timeout(Duration::from_secs(360), wait).await??;
     ///     Ok(())
     /// }
     /// ```
-    pub async fn wait_for_receive(
+    pub async fn wait_for_receive_with_policy(
         &self,
         message: &[u8],
-        polling_config: Option<PollingConfig>,
+        policy: ReceiptPolling,
     ) -> Result<()> {
         let nonce = self.attested_nonce(message)?;
-        let polling_config = match polling_config {
-            Some(config) => config,
-            None => PollingConfig::try_for_receipt(None, None)?,
-        };
+        let polling_config = policy.resolve();
         let max_attempts = polling_config.max_attempts();
         let poll_interval = polling_config.poll_interval_secs();
 
@@ -3268,6 +3284,7 @@ mod tests {
         use alloy_rpc_types::TransactionRequest;
         use alloy_sol_types::SolCall;
         use serde_json::value::to_raw_value;
+        use std::num::{NonZeroU32, NonZeroU64};
         use std::sync::{Arc, Mutex};
         use std::task::{Context, Poll};
         use tower::Service;
@@ -3488,25 +3505,46 @@ mod tests {
         }
 
         #[rstest]
-        #[case::defaults(None, None, 60, 300)]
-        #[case::attempts_only(Some(1), None, 1, 5)]
-        #[case::interval_only(None, Some(7), 60, 420)]
-        #[case::both(Some(3), Some(1), 3, 3)]
-        #[case::legacy_ethereum_interval(Some(60), Some(1_140), 60, 68_400)]
+        #[case::receipt_default(None, 60, 300)]
+        #[case::attestation_default(Some(PollingConfig::default()), 30, 1_800)]
+        #[case::explicit(Some(PollingConfig::try_new(2, 7).unwrap()), 2, 14)]
+        #[tokio::test(start_paused = true)]
+        async fn optional_receipt_config_preserves_explicit_values(
+            #[case] config: Option<PollingConfig>,
+            #[case] expected_reads: usize,
+            #[case] seconds: u64,
+        ) {
+            let (bridge, methods) = bridge(Scenario::MintSucceeds);
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(seconds + 1),
+                bridge.wait_for_receive(&ATTESTED_MESSAGE, config),
+            )
+            .await
+            .expect("the optional API must honor the chosen schedule");
+            assert!(matches!(result, Err(CctpError::ReceiveTimeout)));
+            assert_eq!(start.elapsed(), Duration::from_secs(seconds));
+            assert_eq!(*methods.lock().unwrap(), vec!["eth_call"; expected_reads]);
+        }
+
+        #[rstest]
+        #[case::defaults(ReceiptPolling::Default, 60, 300)]
+        #[case::attempts_only(ReceiptPolling::MaxAttempts(NonZeroU32::new(1).unwrap()), 1, 5)]
+        #[case::interval_only(ReceiptPolling::IntervalSecs(NonZeroU64::new(7).unwrap()), 60, 420)]
+        #[case::both(ReceiptPolling::Custom(PollingConfig::try_new(3, 1).unwrap()), 3, 3)]
+        #[case::legacy_ethereum(ReceiptPolling::Custom(PollingConfig::try_new(60, 1_140).unwrap()), 60, 68_400)]
         #[tokio::test(start_paused = true)]
         async fn returns_receive_timeout_when_polling_exhausts(
-            #[case] attempts: Option<u32>,
-            #[case] interval: Option<u64>,
+            #[case] policy: ReceiptPolling,
             #[case] expected_reads: usize,
             #[case] expected_sleep_secs: u64,
         ) {
             let (bridge, methods) = bridge(Scenario::MintSucceeds);
             let start = tokio::time::Instant::now();
-            let config = PollingConfig::try_for_receipt(attempts, interval).unwrap();
-            assert_eq!(config.total_timeout_secs(), expected_sleep_secs);
+            assert_eq!(policy.resolve().total_timeout_secs(), expected_sleep_secs);
             let err = tokio::time::timeout(
                 Duration::from_secs(expected_sleep_secs + 1),
-                bridge.wait_for_receive(&ATTESTED_MESSAGE, Some(config)),
+                bridge.wait_for_receive_with_policy(&ATTESTED_MESSAGE, policy),
             )
             .await
             .expect("immediate unused replies must exhaust the resolved policy")

@@ -47,7 +47,7 @@ behavior.
 | Drive contracts directly (custom hooks, batch flows) | `TokenMessengerV2Contract` / `MessageTransmitterV2Contract` | Bridge types wrap these. |
 | Look up chain config without a provider | `CctpV1` / `CctpV2` traits on `NamedChain` | Pure functions: domain id, addresses, confirmation times. |
 | Tune attestation polling | `PollingConfig::fast_transfer()` for v2 fast, `PollingConfig::default()` otherwise | Customize via `try_new`, `try_with_max_attempts`, or `try_with_poll_interval_secs`. |
-| Tune destination receipt polling | `PollingConfig::try_for_receipt(attempts, interval_secs)` | Each omitted value uses the receipt default of 60 attempts or five seconds. Pass the resolved policy to `wait_for_receive` to match a displayed schedule. |
+| Tune destination receipt polling | `CctpV2Bridge::wait_for_receive_with_policy` | Use `ReceiptPolling::Default` for 60 attempts at five-second intervals. Show the schedule with `policy.resolve()`. |
 
 ## Footguns
 
@@ -134,6 +134,7 @@ All exports live in `src/lib.rs` under `pub use`. Quick map for navigation:
 | `CctpV2Bridge` (re-export of `CctpV2`) | V2 bridge with fast-transfer support | `src/bridge/v2.rs` |
 | `MintResult` | `Minted(TxHash)` / `AlreadyRelayed` | `src/bridge/v2.rs` |
 | `PollingConfig` | Attestation polling tuning | `src/bridge/config.rs` |
+| `ReceiptPolling` | V2 destination receipt policy and effective schedule | `src/bridge/config.rs` |
 | `TokenState`, `batch_token_state` | ERC-20 allowance/balance helpers | `src/bridge/` |
 | `CctpTransferAsset`, `CctpV2Route`, `ForwardingServiceRoute`, `RestrictedDestinationCaller`, `UsdcAmount` | Asset, route, forwarding, restricted-caller, and amount primitives | `src/primitives.rs` |
 | `CctpV1`, `CctpV2` traits | Chain config on `NamedChain` | `src/chain/config.rs`, `src/chain/v2.rs` |

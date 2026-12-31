@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Standard transfers to Ethereum now schedule up to five minutes of sleeps
   instead of 19 hours. Applications that self-relay on timeout may sign and
   pay destination gas sooner. Explicit configurations retain their timing.
-  Use `PollingConfig::try_for_receipt` to resolve optional overrides before
-  waiting. See the [migration notes](README.md#destination-receipt-polling)
+  Use `wait_for_receive_with_policy` with `ReceiptPolling` to name the policy
+  and `resolve()` to inspect it. See the [migration notes](README.md#destination-receipt-polling)
   ([#203](https://github.com/suchapalaver/cctp-rs/issues/203)).
 
 ### Fixed

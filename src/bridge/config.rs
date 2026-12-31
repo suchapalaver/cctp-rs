@@ -113,35 +113,59 @@ impl Default for PollingConfig {
     }
 }
 
-impl PollingConfig {
-    /// Resolve the policy for [`crate::CctpV2Bridge::wait_for_receive`].
-    ///
-    /// Omitted values default independently to 60 attempts and five seconds
-    /// for both Standard and Fast transfers. Use the same configuration to
-    /// display the schedule and to start polling. The interval budget excludes
-    /// RPC time and includes the sleep after the final unused reply.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`crate::CctpError::InvalidConfig`] for a zero override.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use cctp_rs::PollingConfig;
-    ///
-    /// let polling = PollingConfig::try_for_receipt(Some(3), None)?;
-    /// assert_eq!(polling.poll_interval_secs(), 5);
-    /// assert_eq!(polling.total_timeout_secs(), 15);
-    /// # Ok::<(), cctp_rs::CctpError>(())
-    /// ```
-    pub fn try_for_receipt(
-        max_attempts: Option<u32>,
-        poll_interval_secs: Option<u64>,
-    ) -> Result<Self> {
-        Self::try_new(max_attempts.unwrap_or(60), poll_interval_secs.unwrap_or(5))
-    }
+/// Select how [`crate::CctpV2Bridge::wait_for_receive_with_policy`] polls the
+/// destination once Iris has attested a message. Standard and Fast transfers
+/// share the same defaults on all routes.
+///
+/// ```
+/// use cctp_rs::ReceiptPolling;
+/// use std::num::NonZeroU32;
+///
+/// let policy = ReceiptPolling::MaxAttempts(NonZeroU32::new(3).unwrap());
+/// let schedule = policy.resolve();
+/// assert_eq!(schedule.poll_interval_secs(), 5);
+/// assert_eq!(schedule.total_timeout_secs(), 15);
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReceiptPolling {
+    /// Check up to 60 times and sleep five seconds after each unused reply.
+    #[default]
+    Default,
+    /// Override the attempt count and keep the five-second interval.
+    MaxAttempts(NonZeroU32),
+    /// Override the interval in seconds and keep the 60-attempt limit.
+    IntervalSecs(NonZeroU64),
+    /// Use both values from an explicit, validated configuration.
+    Custom(PollingConfig),
+}
 
+impl ReceiptPolling {
+    /// Return the schedule used by the bridge, for example to display it
+    /// before starting a wait. The interval budget includes the last sleep
+    /// and excludes RPC time.
+    #[must_use]
+    pub const fn resolve(self) -> PollingConfig {
+        const DEFAULTS: PollingConfig = PollingConfig {
+            max_attempts: NonZeroU32::new(60).expect("positive receipt attempt count"),
+            poll_interval_secs: NonZeroU64::new(5).expect("positive receipt interval"),
+        };
+        match self {
+            Self::Default => DEFAULTS,
+            Self::MaxAttempts(max_attempts) => PollingConfig {
+                max_attempts,
+                ..DEFAULTS
+            },
+            Self::IntervalSecs(poll_interval_secs) => PollingConfig {
+                poll_interval_secs,
+                ..DEFAULTS
+            },
+            Self::Custom(config) => config,
+        }
+    }
+}
+
+impl PollingConfig {
     /// Creates a polling configuration optimized for CCTP v2 fast transfers.
     ///
     /// - `max_attempts`: 30
@@ -268,20 +292,6 @@ impl PollingConfig {
 mod tests {
     use super::*;
     use crate::error::CctpError;
-
-    #[test]
-    fn receipt_zero_overrides_are_not_defaults() {
-        assert!(matches!(
-            PollingConfig::try_for_receipt(Some(0), None),
-            Err(CctpError::InvalidConfig(
-                ConfigError::PollingMaxAttemptsZero
-            ))
-        ));
-        assert!(matches!(
-            PollingConfig::try_for_receipt(None, Some(0)),
-            Err(CctpError::InvalidConfig(ConfigError::PollingIntervalZero))
-        ));
-    }
 
     #[test]
     fn test_default_config() {

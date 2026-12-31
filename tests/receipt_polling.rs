@@ -11,7 +11,7 @@ use alloy_chains::NamedChain;
 use alloy_primitives::{Address, B256, U256};
 use alloy_provider::ProviderBuilder;
 use alloy_transport::mock::Asserter;
-use cctp_rs::{CctpError, CctpV2, CctpV2Bridge, TransferMode};
+use cctp_rs::{CctpError, CctpV2, CctpV2Bridge, ReceiptPolling, TransferMode};
 use rstest::rstest;
 use tokio::time::{timeout, Instant};
 
@@ -93,7 +93,7 @@ async fn receipt_defaults_are_independent_of_finality(
     let start = Instant::now();
     let result = timeout(
         Duration::from_secs(301),
-        bridge.wait_for_receive(&message, None),
+        bridge.wait_for_receive_with_policy(&message, ReceiptPolling::Default),
     )
     .await
     .expect("immediate RPC replies must fit within the five-minute interval budget");

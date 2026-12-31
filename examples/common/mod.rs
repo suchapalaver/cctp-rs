@@ -15,7 +15,7 @@ use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_signer_local::PrivateKeySigner;
 use cctp_rs::{
     AttestationBytes, CctpError, CctpV2, CctpV2Bridge, Erc20Contract, FinalityThreshold,
-    MintResult, PollingConfig, TransferMode,
+    MintResult, PollingConfig, ReceiptPolling, TransferMode,
 };
 use funded_v2::{
     format_eth_balance, format_usdc_balance, redacted_rpc_url, tx_url, FundedV2Error,
@@ -250,7 +250,7 @@ async fn relay_and_confirm<P: Provider + Clone>(
     }
     // A submission hash alone does not establish that the message was received.
     println!("Waiting for the destination to confirm receipt");
-    let wait = bridge.wait_for_receive(&message, None);
+    let wait = bridge.wait_for_receive_with_policy(&message, ReceiptPolling::Default);
     tokio::time::timeout(RECEIPT_TIMEOUT, wait)
         .await
         .map_err(|_| FundedV2Error::ReceiptDeadline)??;
