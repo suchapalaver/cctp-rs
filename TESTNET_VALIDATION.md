@@ -62,8 +62,10 @@ EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation
 - Both examples print the burn hash and Iris URL. The bridge uses the attested
   message to check for a prior relay before attempting a mint.
 - `PASSED` means the destination transmitter reported the attested nonce as
-  used. The examples poll up to 60 times at five-second intervals. A mint
-  submission hash alone cannot establish receipt.
+  used. After `mint_if_needed` returns, the examples check immediately and
+  sleep five seconds after each unused reply, up to 60 checks. A separate
+  six-minute deadline covers the entire receipt wait, including stalled
+  RPC reads. It excludes the preceding mint preflight and submission.
 
 If an operation times out, **do not repeat the burn**. Check the printed
 transaction hashes in the corresponding explorers. For a successful burn,

@@ -63,6 +63,25 @@ fn extract_message_sent(
     Ok((message.to_vec(), keccak256(&message)))
 }
 
+fn attestation_timeout(config: PollingConfig, elapsed: std::time::Duration) -> CctpError {
+    let max_attempts = config.max_attempts();
+    let interval_budget_secs = config.total_timeout_secs();
+    let total_duration_secs = elapsed.as_secs();
+    spans::record_error_with_context(
+        "AttestationTimeout",
+        &format!("Attestation polling timed out after {max_attempts} attempts"),
+        Some(&format!(
+            "Elapsed {total_duration_secs}s, configured interval budget {interval_budget_secs}s"
+        )),
+    );
+    error!(
+        total_duration_secs,
+        interval_budget_secs,
+        event = "attestation_timeout"
+    );
+    CctpError::AttestationTimeout
+}
+
 pub(super) fn attestation_api_reported_failed() -> CctpError {
     spans::record_error_with_context(
         "AttestationFailed",

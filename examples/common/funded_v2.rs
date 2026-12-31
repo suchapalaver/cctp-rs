@@ -47,6 +47,8 @@ pub enum FundedV2Error {
     },
     #[error("source transaction {tx_hash} reverted")]
     Reverted { tx_hash: TxHash },
+    #[error("destination receipt deadline elapsed, check the original transfer before recovery")]
+    ReceiptDeadline,
     #[error("funded examples refuse mainnet routes; use testnet source and destination chains")]
     MainnetRoute,
     #[error(

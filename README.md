@@ -501,7 +501,7 @@ use cctp_rs::{CctpError, ConfigError, PollingConfig};
 let max_attempts = 30;
 let poll_interval_secs = 5;
 match PollingConfig::try_new(max_attempts, poll_interval_secs) {
-    Ok(config) => println!("Polling timeout: {}s", config.total_timeout_secs()),
+    Ok(config) => println!("Interval budget: {}s", config.total_timeout_secs()),
     Err(CctpError::InvalidConfig(ConfigError::PollingMaxAttemptsZero)) => {
         println!("At least one polling attempt is required");
     }
@@ -557,10 +557,15 @@ match v2_bridge.get_attestation(tx_hash, PollingConfig::fast_transfer()).await {
 
 ### Custom Polling Configuration
 
+`PollingConfig` limits attempts. `total_timeout_secs()` multiplies the attempt
+count by the interval and excludes time spent waiting for responses. Both
+Iris clients sleep for five minutes in place of the normal interval on HTTP
+429. A destination provider can leave a receipt read pending indefinitely.
+
 ```rust
 use cctp_rs::PollingConfig;
 
-// V1: Wait up to 10 minutes with 30-second intervals
+// V1: Allow 20 attempts with 30-second intervals
 let attestation = bridge.get_attestation(
     message_hash,
     PollingConfig::try_new(20, 30)?,
@@ -578,10 +583,19 @@ let (message, attestation) = v2_bridge.get_attestation(
     PollingConfig::try_new(60, 10)?,
 ).await?;
 
-// Check total timeout
-let config = PollingConfig::default();
-println!("Max wait time: {} seconds", config.total_timeout_secs());
+// Bound receipt observation, including all reads and sleeps.
+let config = PollingConfig::try_new(60, 5)?;
+let wait = v2_bridge.wait_for_receive(&message, Some(config));
+tokio::time::timeout(std::time::Duration::from_secs(360), wait).await??;
 ```
+
+The first receipt check runs immediately. Each unused reply adds a sleep,
+including the last. In this example the first `?` propagates Tokio's
+`Elapsed` if the six-minute deadline expires. The second propagates SDK
+errors, including `CctpError::ReceiveTimeout` after 60 unused replies and
+their sleeps. Either timeout leaves the outcome uncertain. Check the
+original message again before taking any recovery action. Never repeat
+the burn because a receipt check timed out.
 
 ### Chain Configuration
 

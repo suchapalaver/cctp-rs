@@ -807,7 +807,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ) -> Result<(Vec<u8>, AttestationBytes)> {
         let max_attempts = polling_config.max_attempts();
         let poll_interval = polling_config.poll_interval_secs();
-        let total_timeout_secs = polling_config.total_timeout_secs();
+        let started = tokio::time::Instant::now();
 
         let span = spans::get_v2_attestation_with_retry(
             tx_hash,
@@ -950,16 +950,10 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                 }
             }
 
-            spans::record_error_with_context(
-                "AttestationTimeout",
-                &format!("Attestation polling timed out after {max_attempts} attempts"),
-                Some(&format!("Total duration: {total_timeout_secs} seconds")),
-            );
-            error!(
-                total_duration_secs = total_timeout_secs,
-                event = "attestation_timeout"
-            );
-            Err(CctpError::AttestationTimeout)
+            Err(super::attestation_timeout(
+                polling_config,
+                started.elapsed(),
+            ))
         }
         .instrument(span)
         .await
@@ -1311,6 +1305,11 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// is complete. The message must pass the destination and nonce checks
     /// described in [`Self::mint`] before polling starts.
     ///
+    /// The first read starts immediately. Every unused reply triggers a sleep,
+    /// including the last one. A pending read can outlast the entire interval
+    /// budget. Use [`tokio::time::timeout`] to limit the whole observation,
+    /// including RPC time. Stopping observation cannot cancel a submitted mint.
+    ///
     /// # Arguments
     ///
     /// * `message` - The canonical message bytes (from [`Self::get_attestation`])
@@ -1321,23 +1320,26 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// * `Ok(())` when the message has been received
     /// * [`CctpError::UnexpectedNonceStatus`] immediately for an unexpected nonce status
-    /// * `Err(CctpError::ReceiveTimeout)` if max attempts exceeded.
-    ///   This is distinct from [`CctpError::AttestationTimeout`] — by
-    ///   the time this method runs, attestation has already succeeded;
-    ///   what timed out is observing the destination-chain receipt.
+    /// * [`CctpError::ReceiveTimeout`] after all attempts returned unused and
+    ///   the final sleep completed. Receipt may still occur later.
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// let burn_tx = bridge.burn(amount, from, usdc).await?;
-    /// let (message, _attestation) = bridge.get_attestation(
-    ///     burn_tx,
-    ///     PollingConfig::fast_transfer(),
-    /// ).await?;
+    /// ```no_run
+    /// use alloy_provider::Provider;
+    /// use cctp_rs::{CctpV2Bridge, PollingConfig};
+    /// use std::time::Duration;
     ///
-    /// // Wait for completion (relayer or self)
-    /// bridge.wait_for_receive(&message, None).await?;
-    /// println!("Transfer complete!");
+    /// async fn observe<P: Provider + Clone>(
+    ///     bridge: &CctpV2Bridge<P>,
+    ///     message: &[u8],
+    /// ) -> Result<(), Box<dyn std::error::Error>> {
+    ///     let polling = PollingConfig::try_new(60, 5)?;
+    ///     let wait = bridge.wait_for_receive(message, Some(polling));
+    ///     // The outer error is Tokio's Elapsed. The inner error is CctpError.
+    ///     tokio::time::timeout(Duration::from_secs(360), wait).await??;
+    ///     Ok(())
+    /// }
     /// ```
     pub async fn wait_for_receive(
         &self,
@@ -3287,6 +3289,8 @@ mod tests {
         #[derive(Clone, Copy)]
         enum Scenario {
             AlreadyReceived,
+            DelayedReceipt,
+            ReceiptStalls,
             InvalidPreflight(U256),
             InvalidRecheck(U256),
             MintSucceeds,
@@ -3368,7 +3372,11 @@ mod tests {
                             let expected = MessageTransmitterV2::usedNoncesCall(NONCE);
                             assert_eq!(tx.input.input().unwrap().as_ref(), expected.abi_encode());
                             let value = match (scenario, after_send) {
-                                (Scenario::RecheckStalls, true) => {
+                                (Scenario::DelayedReceipt, _) => {
+                                    sleep(Duration::from_secs(2)).await;
+                                    U256::ONE
+                                }
+                                (Scenario::ReceiptStalls, _) | (Scenario::RecheckStalls, true) => {
                                     return std::future::pending().await
                                 }
                                 (Scenario::RecheckFails, true) => {
@@ -3414,7 +3422,10 @@ mod tests {
                                 message: "execution reverted: invalid attestation".into(),
                                 data: None,
                             }),
-                            Scenario::AlreadyReceived | Scenario::InvalidPreflight(_) => {
+                            Scenario::AlreadyReceived
+                            | Scenario::DelayedReceipt
+                            | Scenario::ReceiptStalls
+                            | Scenario::InvalidPreflight(_) => {
                                 panic!("only an unused nonce permits a mint")
                             }
                         },
@@ -3487,15 +3498,50 @@ mod tests {
         #[tokio::test(start_paused = true)]
         async fn returns_receive_timeout_when_polling_exhausts() {
             let (bridge, methods) = bridge(Scenario::MintSucceeds);
-            let err = bridge
-                .wait_for_receive(
-                    &ATTESTED_MESSAGE,
-                    Some(PollingConfig::try_new(3, 1).unwrap()),
-                )
-                .await
-                .unwrap_err();
+            let start = tokio::time::Instant::now();
+            let config = PollingConfig::try_new(3, 1).unwrap();
+            let err = tokio::time::timeout(
+                Duration::from_secs(4),
+                bridge.wait_for_receive(&ATTESTED_MESSAGE, Some(config)),
+            )
+            .await
+            .expect("three immediate unused replies exhaust the attempts")
+            .unwrap_err();
             assert!(matches!(err, CctpError::ReceiveTimeout));
+            // v9 sleeps after every unused reply, including the last one.
+            assert_eq!(start.elapsed(), Duration::from_secs(3));
             assert_eq!(*methods.lock().unwrap(), ["eth_call"; 3]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn receipt_can_arrive_after_the_interval_budget() {
+            let (bridge, methods) = bridge(Scenario::DelayedReceipt);
+            let config = PollingConfig::try_new(1, 1).unwrap();
+            let start = tokio::time::Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                bridge.wait_for_receive(&ATTESTED_MESSAGE, Some(config)),
+            )
+            .await
+            .expect("the caller allows three seconds")
+            .expect("the first read succeeds after two seconds");
+            assert_eq!(start.elapsed(), Duration::from_secs(2));
+            assert_eq!(*methods.lock().unwrap(), ["eth_call"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn caller_deadline_interrupts_a_pending_receipt_read() {
+            let (bridge, methods) = bridge(Scenario::ReceiptStalls);
+            let config = PollingConfig::try_new(1, 1).unwrap();
+            let start = tokio::time::Instant::now();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                bridge.wait_for_receive(&ATTESTED_MESSAGE, Some(config)),
+            )
+            .await;
+            result.expect_err("a pending read cannot exhaust the SDK attempt budget");
+            assert_eq!(start.elapsed(), Duration::from_secs(2));
+            assert_eq!(*methods.lock().unwrap(), ["eth_call"]);
         }
 
         #[rstest]
