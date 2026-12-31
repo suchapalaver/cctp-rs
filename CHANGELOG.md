@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   values, exact threshold enums and executed finality are unchanged
   ([#205](https://github.com/suchapalaver/cctp-rs/issues/205)).
 
+### Removed
+
+- Retired the `debug_message` and `recover_transfer` examples tied to one
+  historical burn. The recovery script could submit a mint without checking
+  `EXECUTE_TRANSFER`. For an interrupted transfer, follow the
+  [recovery instructions](TESTNET_VALIDATION.md#interpret-the-result) with
+  the original burn hash.
+
 ## [9.0.1] - 2026-12-13
 
 ### Fixed
