@@ -1,0 +1,29 @@
+name: Check RustSec findings
+description: Audit the checkout independently of cargo-audit exclusions and enforce the reviewed baseline.
+inputs:
+  mode:
+    description: Use ci for regressions or release before publication
+    required: true
+  accepted-release:
+    description: Maintainer acceptance of RUSTSEC-2026-0387 for a single tag and commit
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2
+      with:
+        tool: cargo-audit@0.23.0
+    - name: Audit locked dependencies
+      shell: bash
+      env:
+        AUDIT_MODE: ${{ inputs.mode }}
+        ACCEPTED_RELEASE: ${{ inputs.accepted-release }}
+      run: python3 "$GITHUB_ACTION_PATH/check.py"
+    - name: Upload audit results
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: security-audit-results
+        path: ${{ runner.temp }}/audit-results.json
+        if-no-files-found: error
