@@ -1313,8 +1313,10 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// # Arguments
     ///
     /// * `message` - The canonical message bytes (from [`Self::get_attestation`])
-    /// * `polling_config` - Optional validated polling settings. When omitted,
-    ///   uses 60 attempts and a chain-appropriate interval.
+    /// * `polling_config` - With `None`, both Standard and Fast transfers use
+    ///   up to 60 reads at five-second intervals on every destination. Use
+    ///   [`PollingConfig::try_for_receipt`] to resolve partial overrides.
+    ///   An explicit configuration sets both values as supplied.
     ///
     /// # Returns
     ///
@@ -1334,7 +1336,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///     bridge: &CctpV2Bridge<P>,
     ///     message: &[u8],
     /// ) -> Result<(), Box<dyn std::error::Error>> {
-    ///     let polling = PollingConfig::try_new(60, 5)?;
+    ///     let polling = PollingConfig::try_for_receipt(None, None)?;
     ///     let wait = bridge.wait_for_receive(message, Some(polling));
     ///     // The outer error is Tokio's Elapsed. The inner error is CctpError.
     ///     tokio::time::timeout(Duration::from_secs(360), wait).await??;
@@ -1349,18 +1351,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         let nonce = self.attested_nonce(message)?;
         let polling_config = match polling_config {
             Some(config) => config,
-            None => {
-                let poll_interval = if self.transfer_mode.is_fast() {
-                    self.destination_chain
-                        .fast_transfer_confirmation_time_seconds()
-                        .unwrap_or(5)
-                } else {
-                    self.destination_chain
-                        .standard_transfer_confirmation_time_seconds()
-                        .unwrap_or(60)
-                };
-                PollingConfig::try_new(60, poll_interval)?
-            }
+            None => PollingConfig::try_for_receipt(None, None)?,
         };
         let max_attempts = polling_config.max_attempts();
         let poll_interval = polling_config.poll_interval_secs();
@@ -1378,6 +1369,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             info!(
                 max_attempts = max_attempts,
                 poll_interval_secs = poll_interval,
+                interval_budget_secs = polling_config.total_timeout_secs(),
                 fast_transfer = self.transfer_mode.is_fast(),
                 version = "v2",
                 event = "wait_for_receive_started"
@@ -3495,22 +3487,34 @@ mod tests {
             assert_eq!(*methods.lock().unwrap(), ["eth_call", "eth_call"]);
         }
 
+        #[rstest]
+        #[case::defaults(None, None, 60, 300)]
+        #[case::attempts_only(Some(1), None, 1, 5)]
+        #[case::interval_only(None, Some(7), 60, 420)]
+        #[case::both(Some(3), Some(1), 3, 3)]
+        #[case::legacy_ethereum_interval(Some(60), Some(1_140), 60, 68_400)]
         #[tokio::test(start_paused = true)]
-        async fn returns_receive_timeout_when_polling_exhausts() {
+        async fn returns_receive_timeout_when_polling_exhausts(
+            #[case] attempts: Option<u32>,
+            #[case] interval: Option<u64>,
+            #[case] expected_reads: usize,
+            #[case] expected_sleep_secs: u64,
+        ) {
             let (bridge, methods) = bridge(Scenario::MintSucceeds);
             let start = tokio::time::Instant::now();
-            let config = PollingConfig::try_new(3, 1).unwrap();
+            let config = PollingConfig::try_for_receipt(attempts, interval).unwrap();
+            assert_eq!(config.total_timeout_secs(), expected_sleep_secs);
             let err = tokio::time::timeout(
-                Duration::from_secs(4),
+                Duration::from_secs(expected_sleep_secs + 1),
                 bridge.wait_for_receive(&ATTESTED_MESSAGE, Some(config)),
             )
             .await
-            .expect("three immediate unused replies exhaust the attempts")
+            .expect("immediate unused replies must exhaust the resolved policy")
             .unwrap_err();
             assert!(matches!(err, CctpError::ReceiveTimeout));
             // v9 sleeps after every unused reply, including the last one.
-            assert_eq!(start.elapsed(), Duration::from_secs(3));
-            assert_eq!(*methods.lock().unwrap(), ["eth_call"; 3]);
+            assert_eq!(start.elapsed(), Duration::from_secs(expected_sleep_secs));
+            assert_eq!(*methods.lock().unwrap(), vec!["eth_call"; expected_reads]);
         }
 
         #[tokio::test(start_paused = true)]

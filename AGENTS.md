@@ -47,6 +47,7 @@ behavior.
 | Drive contracts directly (custom hooks, batch flows) | `TokenMessengerV2Contract` / `MessageTransmitterV2Contract` | Bridge types wrap these. |
 | Look up chain config without a provider | `CctpV1` / `CctpV2` traits on `NamedChain` | Pure functions: domain id, addresses, confirmation times. |
 | Tune attestation polling | `PollingConfig::fast_transfer()` for v2 fast, `PollingConfig::default()` otherwise | Customize via `try_new`, `try_with_max_attempts`, or `try_with_poll_interval_secs`. |
+| Tune destination receipt polling | `PollingConfig::try_for_receipt(attempts, interval_secs)` | Each omitted value uses the receipt default of 60 attempts or five seconds. Pass the resolved policy to `wait_for_receive` to match a displayed schedule. |
 
 ## Footguns
 

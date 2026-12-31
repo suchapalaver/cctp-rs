@@ -583,18 +583,46 @@ let (message, attestation) = v2_bridge.get_attestation(
     PollingConfig::try_new(60, 10)?,
 ).await?;
 
-// Bound receipt observation, including all reads and sleeps.
-let config = PollingConfig::try_new(60, 5)?;
+// Resolve optional overrides once. Show the same policy you pass to the bridge.
+let config = PollingConfig::try_for_receipt(None, None)?;
+println!(
+    "{} receipt checks every {}s, up to {}s of scheduled sleeps",
+    config.max_attempts(), config.poll_interval_secs(), config.total_timeout_secs(),
+);
 let wait = v2_bridge.wait_for_receive(&message, Some(config));
 tokio::time::timeout(std::time::Duration::from_secs(360), wait).await??;
 ```
 
-The first receipt check runs immediately. Each unused reply adds a sleep,
-including the last. In this example the first `?` propagates Tokio's
+#### Destination receipt polling
+
+`wait_for_receive(&message, None)` checks immediately, then sleeps five
+seconds after each unused reply, including the last. Standard and Fast
+transfers use the same 60-check limit. This schedules up to five minutes of
+sleeps and at most 60 destination reads per wait. RPC time is additional.
+An RPC error stops the wait immediately.
+
+Pass optional attempts and interval seconds to `PollingConfig::try_for_receipt`.
+For example, `(Some(3), None)` keeps five-second intervals and
+`(None, Some(15))` keeps 60 attempts. Both values must be positive when
+supplied. `PollingConfig::default()` and `fast_transfer()` remain attestation
+presets.
+
+In the example above the first `?` on the timeout call propagates Tokio's
 `Elapsed` if the six-minute deadline expires. The second propagates SDK
 errors, including `CctpError::ReceiveTimeout` after 60 unused replies and
-their sleeps. Either timeout leaves the outcome uncertain. Check the
-original message again before taking any recovery action. Never repeat
+their sleeps. Either timeout leaves the outcome uncertain.
+
+**Upgrading from 9.0.2 or earlier.** The old default used destination
+confirmation estimates, so Standard transfers to Ethereum could sleep for
+19 hours. The new cadence increases RPC frequency on slow routes and
+reduces it on routes that previously polled every second. Explicit
+configurations keep their timing. To retain the old Standard Ethereum
+schedule, pass `Some(PollingConfig::try_new(60, 1_140)?)`.
+
+If your application self-relays after a timeout, review when it asks
+for a signature or spends destination gas. That can happen much sooner.
+Waiting is read-only. Recheck receipt for the original message before
+recovery and use `mint_if_needed` for an authorized self-relay. Never repeat
 the burn because a receipt check timed out.
 
 ### Chain Configuration

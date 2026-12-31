@@ -24,7 +24,6 @@ use funded_v2::{
 use url::Url;
 
 const FAST_FEE_BUFFER_PERCENT: u32 = 20;
-const RECEIVE_ATTEMPTS: u32 = 60;
 // Five minutes of scheduled sleeps plus one minute for all destination reads.
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(360);
 
@@ -251,8 +250,7 @@ async fn relay_and_confirm<P: Provider + Clone>(
     }
     // A submission hash alone does not establish that the message was received.
     println!("Waiting for the destination to confirm receipt");
-    let config = PollingConfig::try_new(RECEIVE_ATTEMPTS, 5)?;
-    let wait = bridge.wait_for_receive(&message, Some(config));
+    let wait = bridge.wait_for_receive(&message, None);
     tokio::time::timeout(RECEIPT_TIMEOUT, wait)
         .await
         .map_err(|_| FundedV2Error::ReceiptDeadline)??;
@@ -349,7 +347,7 @@ mod tests {
                 rpc.push_success(&used);
             }
             Relay::Unconfirmed => {
-                for _ in 0..RECEIVE_ATTEMPTS {
+                for _ in 0..60 {
                     rpc.push_success(&unused);
                 }
             }

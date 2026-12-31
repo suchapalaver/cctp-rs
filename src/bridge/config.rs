@@ -114,6 +114,34 @@ impl Default for PollingConfig {
 }
 
 impl PollingConfig {
+    /// Resolve the policy for [`crate::CctpV2Bridge::wait_for_receive`].
+    ///
+    /// Omitted values default independently to 60 attempts and five seconds
+    /// for both Standard and Fast transfers. Use the same configuration to
+    /// display the schedule and to start polling. The interval budget excludes
+    /// RPC time and includes the sleep after the final unused reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CctpError::InvalidConfig`] for a zero override.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use cctp_rs::PollingConfig;
+    ///
+    /// let polling = PollingConfig::try_for_receipt(Some(3), None)?;
+    /// assert_eq!(polling.poll_interval_secs(), 5);
+    /// assert_eq!(polling.total_timeout_secs(), 15);
+    /// # Ok::<(), cctp_rs::CctpError>(())
+    /// ```
+    pub fn try_for_receipt(
+        max_attempts: Option<u32>,
+        poll_interval_secs: Option<u64>,
+    ) -> Result<Self> {
+        Self::try_new(max_attempts.unwrap_or(60), poll_interval_secs.unwrap_or(5))
+    }
+
     /// Creates a polling configuration optimized for CCTP v2 fast transfers.
     ///
     /// - `max_attempts`: 30
@@ -240,6 +268,20 @@ impl PollingConfig {
 mod tests {
     use super::*;
     use crate::error::CctpError;
+
+    #[test]
+    fn receipt_zero_overrides_are_not_defaults() {
+        assert!(matches!(
+            PollingConfig::try_for_receipt(Some(0), None),
+            Err(CctpError::InvalidConfig(
+                ConfigError::PollingMaxAttemptsZero
+            ))
+        ));
+        assert!(matches!(
+            PollingConfig::try_for_receipt(None, Some(0)),
+            Err(CctpError::InvalidConfig(ConfigError::PollingIntervalZero))
+        ));
+    }
 
     #[test]
     fn test_default_config() {
