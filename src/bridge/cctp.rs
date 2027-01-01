@@ -23,10 +23,10 @@ use super::bridge_trait::CctpBridge;
 use super::config::{iris_api_url, PollingConfig, ATTESTATION_PATH_V1};
 use crate::protocol::FinalityThreshold;
 
-/// CCTP v1 bridge implementation
+/// Inspect existing CCTP V1 burns and retrieve their attestations.
 ///
-/// This struct provides the core functionality for bridging USDC across chains
-/// using Circle's Cross-Chain Transfer Protocol (CCTP).
+/// Use [`crate::CctpV2Bridge`] for new transfers. V1 messages must be
+/// looked up using their original transmitter and message hash.
 ///
 /// # Example
 ///
@@ -441,12 +441,13 @@ mod tests {
     #[case(NamedChain::Arbitrum, NamedChain::Base)]
     #[case(NamedChain::Base, NamedChain::Polygon)]
     #[case(NamedChain::Sepolia, NamedChain::ArbitrumSepolia)]
-    fn test_cross_chain_compatibility(#[case] source: NamedChain, #[case] destination: NamedChain) {
-        // Test that chains are supported
-        assert!(source.is_supported());
-        assert!(destination.is_supported());
-
-        // Test that we can get domain IDs for supported chains
+    fn retired_routes_retain_legacy_lookups(
+        #[case] source: NamedChain,
+        #[case] destination: NamedChain,
+    ) {
+        assert!(!source.is_supported());
+        assert!(crate::CctpV2Route::new(source, destination).is_ok());
+        assert!(source.message_transmitter_address().is_ok());
         assert!(source.cctp_domain_id().is_ok());
         assert!(destination.cctp_domain_id().is_ok());
         assert!(source.token_messenger_address().is_ok());

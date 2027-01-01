@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- [Circle retired V1 EVM burns](https://developers.circle.com/cctp/migration-from-v1-to-v2).
+  `CctpV1::is_supported()` returns false for every `NamedChain`. Use
+  `CctpV2Bridge` for new transfers. Existing V1 message, attestation and
+  address lookups remain available independently of burn support ([#218](https://github.com/suchapalaver/cctp-rs/issues/218)).
+
+### Deprecated
+
+- V1 `TokenMessengerContract::deposit_for_burn_call_builder` and
+  `deposit_for_burn_transaction` still encode requests for compatibility.
+  Avoid submitting them to retired contracts.
+
 ## [9.1.0] - 2026-12-31
 
 ### Changed

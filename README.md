@@ -35,9 +35,9 @@ Circle software, and protocol currency work is tracked publicly in the
 cctp-rs has two layers with different coverage. Read both before
 choosing an integration path.
 
-- **Bridge SDK** — `CctpV2Bridge`, `Cctp`, and the `CctpV1` / `CctpV2`
-  traits on `alloy_chains::NamedChain` can burn modeled CCTP assets and
-  relay attestations end-to-end for the chains listed below. These are
+- **Bridge SDK** — Use `CctpV2Bridge` for new burns and relays.
+  Use `Cctp` only for [existing V1 transfers](#cctp-v1-legacy).
+  The V2 chains listed below are
   the chains where `NamedChain::supports_cctp_v2()` returns `true`.
 - **Protocol parser** — `ParsedV2Message`, `ParsedV2MessageSummary`,
   and the `DomainId` enum recognize all 31 domain IDs in Circle's
@@ -219,10 +219,22 @@ fast EURC burns require callers to supply an externally sourced `max_fee`.
 
 ### CCTP v1 (Legacy)
 
-The original v1 chain families (Ethereum, Arbitrum, Base, Optimism,
-Avalanche, Polygon, Unichain) and the six USDC testnets above remain
-supported through `Cctp` and the `CctpV1` trait for backwards
-compatibility. v1 has no Unichain testnet entry.
+[Circle disabled V1 `depositForBurn`](https://developers.circle.com/cctp/migration-from-v1-to-v2)
+on December 1, 2026, except on Noble, which is outside this EVM SDK.
+**Use `CctpV2Route` and `CctpV2Bridge` for new transfers.** Do not approve
+a V1 messenger or submit a V1 burn. The deprecated V1 builders still encode
+calldata for compatibility. They do not check on-chain availability.
+
+`CctpV1::is_supported()` now returns `false` for every `NamedChain`.
+For an existing burn, keep its original V1 contract addresses and
+[look up its attestation by message hash](#fetching-a-v1-attestation).
+Call the relevant metadata accessor directly. Do not use burn eligibility
+to gate recovery or initiate another burn.
+
+**V1 replacement deadline.** Circle requires any change to the mint
+recipient or destination caller **before January 12, 2027**. See the
+[migration guide](https://developers.circle.com/cctp/migration-from-v1-to-v2)
+for `replaceDepositForBurn`. This deadline applies to replacement only.
 
 ## Quick Start
 
@@ -828,12 +840,12 @@ Check out the [`examples/`](examples/) directory for complete working examples:
 - [`v2_standard_transfer.rs`](examples/v2_standard_transfer.rs) - Standard transfer with finality
 - [`v2_fast_transfer.rs`](examples/v2_fast_transfer.rs) - Fast transfer (<30s settlement)
 - [`testnet_validation.rs`](examples/testnet_validation.rs) - Opt-in funded, chain-configurable testnet transfer harness
+- [`basic_bridge.rs`](examples/basic_bridge.rs) - Inspect a V2 USDC route offline
+- [`multi_chain.rs`](examples/multi_chain.rs) - List validated V2 USDC destinations offline
 
 ### CCTP v1 Examples (Legacy)
 
-- [`basic_bridge.rs`](examples/basic_bridge.rs) - Simple USDC bridge example
-- [`attestation_monitoring.rs`](examples/attestation_monitoring.rs) - Monitor attestation status
-- [`multi_chain.rs`](examples/multi_chain.rs) - Bridge across multiple chains
+- [`attestation_monitoring.rs`](examples/attestation_monitoring.rs) - Simulate attestation monitoring for an existing burn
 
 Start with [offline validation](#integration-validation). The
 [live testnet examples](#live-testnet-testing) require a testnet wallet.

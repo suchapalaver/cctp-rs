@@ -8,11 +8,9 @@ agent-facing file; `CLAUDE.md` points here.
 A Rust SDK for Circle's Cross-Chain Transfer Protocol (CCTP) with two
 layers that have different coverage:
 
-- **Bridge SDK** (`CctpV2Bridge`, `Cctp`, `CctpV1` / `CctpV2` traits) —
-  burns modeled CCTP assets and relays attestations end-to-end.
-  Source/destination chains must return `true` from
-  `NamedChain::supports_cctp_v2()` (v2) or `CctpV1::is_supported()`
-  (v1). Current coverage: USDC across 21 v2-capable mainnet chain families
+- **Bridge SDK** (`CctpV2Bridge` and the `CctpV2` trait) burns modeled assets
+  and relays attestations. Both chains must support V2 according to
+  `NamedChain::supports_cctp_v2()`. USDC covers 21 v2-capable mainnet chain families
   and 21 testnet networks (7 v1 families plus 14 v2-only families: Linea,
   Sonic, Sei, HyperEVM, World Chain, Monad, XDC, Ink, Plume, Arc, Injective,
   Pharos, Cronos, and Plasma), plus EURC on Circle's initial Ethereum <-> Base
@@ -24,8 +22,9 @@ layers that have different coverage:
   can route to or from a given domain; see the README's
   "CCTP domain route-support matrix" for the parse-only decisions.
 
-Supports both CCTP v1 (legacy) and v2 (current, fast transfers with
-sub-30s settlement).
+[V1 EVM burns are retired](README.md#cctp-v1-legacy). `CctpV1::is_supported()`
+returns false for all `NamedChain` values. Preserve historical lookups for
+existing burns. Never recommend a new V1 approval or burn.
 
 The Lean model also covers the v2 bridge route constructor and the
 attestation/mint decision lifecycle. It proves safety properties over an
@@ -39,7 +38,7 @@ behavior.
 |---|---|---|
 | Bridge USDC on a modern chain | `CctpV2Bridge` | The default. Permissionless mint — see relayer-race note below. |
 | Bridge EURC on Ethereum <-> Base | `CctpV2Bridge::burn_asset` / `transfer_asset` with `CctpTransferAsset::Eurc` | Standard mode is modeled now; Circle's public Iris fee endpoint remains USDC-only. |
-| Bridge USDC on a v1-only legacy chain | `Cctp` | You extract the message from chain yourself. |
+| Inspect an existing V1 burn | `Cctp` | Extract the V1 message and query its attestation by message hash. |
 | Submit a burn and let any relayer complete it | `CctpV2Bridge::wait_for_receive` | Cheapest happy path. |
 | Submit a burn and try to self-relay | `CctpV2Bridge::mint_if_needed` | Returns `MintResult::AlreadyRelayed` if a relayer beat you. **Do not use raw `mint`** unless you've checked. |
 | Check if a transfer already completed | `CctpV2Bridge::is_message_received` | Returns `bool`. |

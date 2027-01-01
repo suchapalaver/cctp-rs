@@ -7,7 +7,7 @@
 //! This module contains Alloy-generated contract bindings for interacting with
 //! Circle's Cross-Chain Transfer Protocol smart contracts.
 //!
-//! - v1: Original CCTP contracts (7 chain families)
+//! - v1: Legacy contracts for existing transfers (new EVM burns disabled)
 //! - v2: Enhanced contracts with Fast Transfer, hooks, and 21 v2-capable
 //!   chain families (the 7-family v1 set plus 14 v2-only families). The
 //!   protocol parser handles all 31 domain IDs in Circle's current CCTP
