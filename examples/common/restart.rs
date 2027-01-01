@@ -127,8 +127,8 @@ pub(super) async fn recover(
     let (message, attestation) = bridge
         .get_burn_attestation(saved.burn, selector, polling)
         .await?;
-    if bridge.is_message_received(&message).await? {
-        println!("AlreadyRelayed: destination reports the exact nonce as used");
+    let already_relayed = if bridge.is_message_received(&message).await? {
+        true
     } else if matches!(mode, RecoveryMode::Verify) {
         return Err(FundedV2Error::CheckpointNotSettled);
     } else {
@@ -153,26 +153,29 @@ pub(super) async fn recover(
             if !receipt.status() {
                 return Err(FundedV2Error::MintReverted { tx_hash });
             }
-            confirm_destination(&bridge, &message).await?;
+            false
         } else {
             // Resolve the attestation before arming the journal. After this point, an error
             // or crash might hide a broadcast, so the marker must never trigger a resend.
-            let attempt = journal.begin()?;
+            let attempt = journal.begin(saved.burn, nonce)?;
             match bridge
                 .mint_if_needed(message.clone(), attestation, saved.owner)
                 .await
                 .map_err(|_| FundedV2Error::MintSubmissionUnknown)?
             {
-                MintResult::AlreadyRelayed => {
-                    println!("AlreadyRelayed: destination reports the exact nonce as used")
-                }
+                MintResult::AlreadyRelayed => true,
                 MintResult::Minted(tx) => {
-                    MintJournal::record(attempt, saved.burn, nonce, tx)?;
+                    attempt.record(tx)?;
                     println!("Mint submitted: {tx} ({})", tx_url(destination_chain, tx));
-                    confirm_destination(&bridge, &message).await?;
+                    false
                 }
             }
         }
+    };
+    if already_relayed {
+        println!("AlreadyRelayed: destination reports the exact nonce as used");
+    } else {
+        confirm_destination(&bridge, &message).await?;
     }
     println!(
         "PASSED: {destination_chain} reports receipt for burn {}.",

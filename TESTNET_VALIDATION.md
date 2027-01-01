@@ -84,10 +84,13 @@ the burn and canonical nonce. Keep both files at the same paths for retries.
 If the exact nonce is already used, recovery reports `AlreadyRelayed` and
 `PASSED`. Otherwise `resume` checks the recorded transaction and does not
 resubmit while it is pending, missing from the RPC, or reverted. An incomplete
-journal means submission may have happened; inspect the destination wallet's
-transaction history before retrying. Do not delete the journal to force a retry.
-This guard covers attempts made by this example with its journal intact; it
-does not track mints submitted by older versions or other callers.
+journal means submission may have happened. Keep the journal and inspect the
+wallet's destination transaction history. If the mint settles, run `verify`
+with the original checkpoint. If you cannot establish what happened, stop:
+absence from one RPC is not proof that the mint was never broadcast. Do not
+delete the journal to force a retry. This guard covers attempts made by this
+example with its journal intact; it does not track mints submitted by older
+versions or other callers.
 
 If the burn checkpoint is empty or the burn submission failed ambiguously,
 inspect the source wallet and transaction history before taking any action.

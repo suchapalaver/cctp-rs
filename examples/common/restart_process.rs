@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, ExitCode, Output, Stdio},
     sync::{
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc,
     },
     time::Duration,
@@ -77,16 +77,24 @@ async fn run_cli_child() {
     std::process::exit(if status == ExitCode::SUCCESS { 0 } else { 1 });
 }
 
+#[derive(Clone, Copy)]
+enum MintReply {
+    Hash,
+    AmbiguousError,
+    DelayedHash,
+}
+
 struct Fixture {
     home: PathBuf,
     source: MockServer,
     dest: MockServer,
     iris: MockServer,
     state: Arc<AtomicU8>,
+    mint_received: Arc<AtomicBool>,
 }
 
 impl Fixture {
-    async fn new(ambiguous_send: bool) -> Self {
+    async fn new(mint_reply: MintReply) -> Self {
         static DIR: AtomicUsize = AtomicUsize::new(0);
         let home = env::temp_dir().join(format!(
             "cctp-restart-{}-{}",
@@ -120,10 +128,13 @@ impl Fixture {
             .mount(&iris)
             .await;
         let state = Arc::new(AtomicU8::new(PENDING));
-        let dest_state = state.clone();
+        let mint_received = Arc::new(AtomicBool::new(false));
+        let journal = home.join("burn.json.mint");
         for (server, is_source) in [(&source, true), (&dest, false)] {
             let log = log.clone();
-            let dest_state = dest_state.clone();
+            let journal = journal.clone();
+            let dest_state = state.clone();
+            let mint_received = mint_received.clone();
             Mock::given(method("POST")).and(path("/")).respond_with(move |request: &Request| {
                 let req: Value = request.body_json().unwrap();
                 let status = dest_state.load(Ordering::Relaxed);
@@ -177,11 +188,17 @@ impl Fixture {
                             assert_eq!(tx.input().as_ref(), receiveMessageCall {
                                 message: Bytes::copy_from_slice(&message), attestation: Bytes::copy_from_slice(&ATTESTATION),
                             }.abi_encode());
-                            if ambiguous_send {
-                                return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id": req["id"],
-                                    "error": {"code": -32000, "message": "submission outcome unavailable"}}));
+                            // The write intent must already be visible when the RPC receives the send.
+                            assert!(fs::read(&journal).unwrap().is_empty());
+                            mint_received.store(true, Ordering::Release);
+                            match mint_reply {
+                                MintReply::Hash => json!(MINT),
+                                MintReply::AmbiguousError => return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id": req["id"],
+                                    "error": {"code": -32000, "message": "submission outcome unavailable"}})),
+                                MintReply::DelayedHash => return ResponseTemplate::new(200)
+                                    .set_delay(TIMEOUT * 3)
+                                    .set_body_json(json!({"jsonrpc":"2.0", "id":req["id"], "result": MINT})),
                             }
-                            json!(MINT)
                         }
                     }
                     other => return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id":req["id"],
@@ -196,6 +213,7 @@ impl Fixture {
             dest,
             iris,
             state,
+            mint_received,
         }
     }
 
@@ -249,6 +267,31 @@ impl Fixture {
         assert!(text.contains(expected), "{phase}: {text}");
     }
 
+    async fn interrupt_resume_at(&self, milestone: &str, reached: impl Fn() -> bool) {
+        let mut child = self.spawn("resume");
+        let reached = tokio::time::timeout(TIMEOUT, async {
+            loop {
+                if child.try_wait().unwrap().is_some() {
+                    break false;
+                }
+                if reached() {
+                    break true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        let killed = child.kill();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            reached,
+            "resume did not reach {milestone}: {}",
+            output_text(&output)
+        );
+        killed.unwrap();
+    }
+
     async fn burn_once(&self) {
         self.run("burn-only", true, "Burn confirmed and checkpoint saved")
             .await;
@@ -296,28 +339,16 @@ fn output_text(output: &Output) -> String {
 
 #[tokio::test]
 async fn restart_tracks_pending_mint_without_resending() {
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    let mut child = fixture.spawn("resume");
     let journal = fixture.home.join("burn.json.mint");
-    let saved = tokio::time::timeout(TIMEOUT, async {
-        loop {
-            if let Ok(data) = fs::read_to_string(&journal) {
-                if serde_json::from_str::<Value>(&data).is_ok_and(|v| v["mint"] == json!(MINT)) {
-                    break true;
-                }
-            }
-            if child.try_wait().unwrap().is_some() {
-                break false;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or(false);
-    let _ = child.kill(); // Simulate interruption after submission and before settlement.
-    let output = child.wait_with_output().unwrap();
-    assert!(saved, "mint hash not saved: {}", output_text(&output));
+    fixture
+        .interrupt_resume_at("recorded mint hash", || {
+            fs::read_to_string(&journal).is_ok_and(|data| {
+                serde_json::from_str::<Value>(&data).is_ok_and(|v| v["mint"] == json!(MINT))
+            })
+        })
+        .await;
 
     fixture
         .run("resume", false, "is pending or not visible")
@@ -334,12 +365,33 @@ async fn restart_tracks_pending_mint_without_resending() {
 
 #[tokio::test]
 async fn restart_does_not_retry_an_ambiguous_submission() {
-    let fixture = Fixture::new(true).await;
+    let fixture = Fixture::new(MintReply::AmbiguousError).await;
     fixture.burn_once().await;
     for _ in 0..2 {
         fixture
             .run("resume", false, "mint submission outcome unknown")
             .await;
     }
+    fixture.assert_one_send_per_chain().await;
+}
+
+#[tokio::test]
+async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
+    let fixture = Fixture::new(MintReply::DelayedHash).await;
+    fixture.burn_once().await;
+    fixture
+        .interrupt_resume_at("validated mint request at the RPC", || {
+            fixture.mint_received.load(Ordering::Acquire)
+        })
+        .await;
+    assert!(fs::read(fixture.home.join("burn.json.mint"))
+        .unwrap()
+        .is_empty());
+
+    fixture
+        .run("resume", false, "mint submission outcome unknown")
+        .await;
+    fixture.state.store(SETTLED, Ordering::Relaxed);
+    fixture.run("verify", true, "AlreadyRelayed").await;
     fixture.assert_one_send_per_chain().await;
 }

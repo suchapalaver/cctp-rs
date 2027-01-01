@@ -15,6 +15,13 @@ use super::funded_v2::FundedV2Error;
 
 pub(super) struct MintJournal(PathBuf);
 
+/// The exclusive, durable marker for a mint attempt whose result is not known yet.
+pub(super) struct ArmedMint {
+    file: File,
+    burn: TxHash,
+    nonce: B256,
+}
+
 #[derive(Serialize, Deserialize)]
 struct SubmittedMint {
     burn: TxHash,
@@ -48,7 +55,7 @@ impl MintJournal {
         Ok(Some(record.mint))
     }
 
-    pub(super) fn begin(&self) -> Result<File, FundedV2Error> {
+    pub(super) fn begin(&self, burn: TxHash, nonce: B256) -> Result<ArmedMint, FundedV2Error> {
         // Only one process may arm this checkpoint. Never truncate an existing attempt.
         let file = File::create_new(&self.0).map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
@@ -71,15 +78,17 @@ impl MintJournal {
                 .and_then(|dir| dir.sync_all())
                 .map_err(|_| FundedV2Error::MintJournalUnavailable)?;
         }
-        Ok(file)
+        Ok(ArmedMint { file, burn, nonce })
     }
+}
 
-    pub(super) fn record(
-        mut file: File,
-        burn: TxHash,
-        nonce: B256,
-        mint: TxHash,
-    ) -> Result<(), FundedV2Error> {
+impl ArmedMint {
+    pub(super) fn record(self, mint: TxHash) -> Result<(), FundedV2Error> {
+        let Self {
+            mut file,
+            burn,
+            nonce,
+        } = self;
         serde_json::to_writer(&mut file, &SubmittedMint { burn, nonce, mint })
             .map_err(|_| FundedV2Error::MintJournalWrite { tx_hash: mint })?;
         file.write_all(b"\n")
