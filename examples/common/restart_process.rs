@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command, ExitCode, Output, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     time::Duration,
 };
@@ -172,6 +172,37 @@ enum MintReply {
     DelayedHash,
 }
 
+#[derive(Default)]
+struct PreflightGate {
+    arrived: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl PreflightGate {
+    fn wait_for_peer(&self) -> bool {
+        let mut arrived = self.arrived.lock().unwrap();
+        *arrived += 1;
+        self.ready.notify_all();
+        let (arrived, _) = self
+            .ready
+            .wait_timeout_while(arrived, TIMEOUT, |arrived| *arrived < 2)
+            .unwrap();
+        *arrived == 2
+    }
+}
+
+struct MintRace {
+    competitor: MockServer,
+    preflight: Arc<PreflightGate>,
+    reply_release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+#[derive(Default)]
+struct FixtureOptions<'a> {
+    burn_accepted: Option<Arc<AtomicBool>>,
+    mint_race: Option<&'a MintRace>,
+}
+
 struct Fixture {
     home: tempfile::TempDir,
     source: MockServer,
@@ -189,13 +220,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(mint_reply: MintReply) -> Self {
-        Self::with_delayed_burn_reply(mint_reply, None).await
+        Self::with_options(mint_reply, FixtureOptions::default()).await
     }
 
-    async fn with_delayed_burn_reply(
-        mint_reply: MintReply,
-        burn_accepted: Option<Arc<AtomicBool>>,
-    ) -> Self {
+    async fn with_options(mint_reply: MintReply, options: FixtureOptions<'_>) -> Self {
         let home = tempfile::tempdir().unwrap();
         let (source, dest, iris) = tokio::join!(
             MockServer::start(),
@@ -231,7 +259,10 @@ impl Fixture {
         let fail_estimate = Arc::new(AtomicBool::new(false));
         let received_mint = Arc::new(Mutex::new(None));
         let journal = home.path().join("burn.json.mint");
-        for (server, is_source) in [(&source, true), (&dest, false)] {
+        let endpoints = [(&source, true), (&dest, false)]
+            .into_iter()
+            .chain(options.mint_race.map(|race| (&race.competitor, false)));
+        for (server, is_source) in endpoints {
             let log = log.clone();
             let journal = journal.clone();
             let receipt_status = receipt_status.clone();
@@ -242,7 +273,11 @@ impl Fixture {
             let invalid_nonce_status = invalid_nonce_status.clone();
             let fail_estimate = fail_estimate.clone();
             let received_mint = received_mint.clone();
-            let burn_accepted = burn_accepted.clone();
+            let burn_accepted = options.burn_accepted.clone();
+            let mint_race = options.mint_race.filter(|_| !is_source);
+            let preflight = mint_race.map(|race| race.preflight.clone());
+            let reply_release = mint_race.map(|race| race.reply_release.clone());
+            let endpoint_nonce_reads = AtomicUsize::new(0);
             Mock::given(method("POST")).and(path("/")).respond_with(move |request: &Request| {
                 let req: Value = request.body_json().unwrap();
                 let rpc_error = |message: &str| ResponseTemplate::new(200).set_body_json(json!({
@@ -273,6 +308,18 @@ impl Fixture {
                             assert_eq!(input, &hex::encode_prefixed(usedNoncesCall { nonce: NONCE }.abi_encode()));
                             let used = nonce_used.load(Ordering::Relaxed);
                             let read = nonce_reads.fetch_add(1, Ordering::Relaxed) + 1;
+                            // Independent mock servers let both synchronous responders hold
+                            // the final preflight reply before either client claims the journal.
+                            if preflight.as_ref().is_some_and(|gate| {
+                                let read_number = endpoint_nonce_reads.fetch_add(1, Ordering::Relaxed) + 1;
+                                if read_number != 2 {
+                                    return false;
+                                }
+                                assert!(!journal.exists(), "preflight arrived after a claim");
+                                !gate.wait_for_peer()
+                            }) {
+                                return rpc_error("peer did not reach the mint preflight");
+                            }
                             if read == fail_nonce_read.load(Ordering::Relaxed) {
                                 return rpc_error("temporary nonce read failure");
                             }
@@ -324,6 +371,17 @@ impl Fixture {
                             // The write intent must already be visible when the RPC receives the send.
                             assert!(fs::read(&journal).unwrap().is_empty());
                             let mint = *tx.tx_hash();
+                            if let Some(release) = &reply_release {
+                                let release = release.lock().unwrap();
+                                *received_mint.lock().unwrap() = Some(mint);
+                                // Unlike the crash fixture, this reply stays held through verify.
+                                if release.recv_timeout(TIMEOUT * 3).is_err() {
+                                    return rpc_error("mint reply hold ended without release");
+                                }
+                                return ResponseTemplate::new(200).set_body_json(json!({
+                                    "jsonrpc": "2.0", "id": req["id"], "result": mint,
+                                }));
+                            }
                             *received_mint.lock().unwrap() = Some(mint);
                             match mint_reply {
                                 MintReply::Hash => json!(mint),
@@ -421,10 +479,19 @@ impl Fixture {
     }
 
     async fn verify(&self, used: bool) {
+        self.verify_at(&self.dest, used).await;
+    }
+
+    async fn verify_at(&self, destination: &MockServer, used: bool) {
         let reads = self.nonce_reads.load(Ordering::Relaxed);
         let positive_reads = self.positive_nonce_reads.load(Ordering::Relaxed);
-        self.run(
-            Verify,
+        let child = self
+            .command(Verify)
+            .env("DESTINATION_RPC_URL", destination.uri())
+            .spawn()
+            .unwrap();
+        expect_exit(
+            child,
             if used {
                 Outcome::Success
             } else {
@@ -1072,8 +1139,14 @@ async fn verify_unused_nonce_does_not_prepare_or_submit() {
 #[tokio::test]
 async fn restart_does_not_reburn_when_process_dies_before_the_source_reply() {
     let burn_accepted = Arc::new(AtomicBool::new(false));
-    let fixture =
-        Fixture::with_delayed_burn_reply(MintReply::Hash, Some(burn_accepted.clone())).await;
+    let fixture = Fixture::with_options(
+        MintReply::Hash,
+        FixtureOptions {
+            burn_accepted: Some(burn_accepted.clone()),
+            ..FixtureOptions::default()
+        },
+    )
+    .await;
     fixture
         .interrupt_at(BurnOnly, "validated source burn at the RPC", || {
             burn_accepted.load(Ordering::Relaxed)
@@ -1094,6 +1167,124 @@ async fn restart_does_not_reburn_when_process_dies_before_the_source_reply() {
     assert_eq!(saved_files(fixture.home.path()), reserved);
     fixture.assert_sends(1, 0).await;
     assert!(fixture.iris.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() {
+    struct Contender(Option<Child>);
+
+    impl Contender {
+        fn has_exited(&mut self) -> bool {
+            self.0.as_mut().unwrap().try_wait().unwrap().is_some()
+        }
+
+        fn stop(&mut self) {
+            let _ = self.0.as_mut().unwrap().kill();
+        }
+
+        fn output(mut self) -> Output {
+            self.0.take().unwrap().wait_with_output().unwrap()
+        }
+    }
+
+    impl Drop for Contender {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let (release, reply_release) = mpsc::channel();
+    let race = MintRace {
+        competitor: MockServer::start().await,
+        preflight: Arc::default(),
+        reply_release: Arc::new(Mutex::new(reply_release)),
+    };
+    let fixture = Fixture::with_options(
+        MintReply::Hash,
+        FixtureOptions {
+            mint_race: Some(&race),
+            ..FixtureOptions::default()
+        },
+    )
+    .await;
+    // On unwind, disconnect the reply gate before tearing down either mock server.
+    let release_reply = release;
+    fixture.burn_once().await;
+    let mint_sends = || async {
+        rpc_count(&fixture.dest, is_rpc_send).await + rpc_count(&race.competitor, is_rpc_send).await
+    };
+    let mut first = Contender(Some(fixture.spawn(Resume)));
+    let mut second = Contender(Some(
+        fixture
+            .command(Resume)
+            .env("DESTINATION_RPC_URL", race.competitor.uri())
+            .spawn()
+            .unwrap(),
+    ));
+
+    let _ = wait_until(|| first.has_exited() || second.has_exited()).await;
+    let (mut winner, loser, verify_rpc) = match (first.has_exited(), second.has_exited()) {
+        (false, true) => (first, second, &race.competitor),
+        (true, false) => (second, first, &fixture.dest),
+        _ => {
+            first.stop();
+            second.stop();
+            drop(release_reply);
+            let first = first.output();
+            let second = second.output();
+            assert_eq!(
+                mint_sends().await,
+                1,
+                "destination broadcasts during the race"
+            );
+            panic!(
+                "expected one claim loser and one pending mint: first:\n{}\nsecond:\n{}",
+                output_text(&first),
+                output_text(&second),
+            );
+        }
+    };
+    assert!(wait_until(|| fixture.received_mint.lock().unwrap().is_some()).await);
+    assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 4);
+    assert_eq!(*race.preflight.arrived.lock().unwrap(), 2);
+    assert_outcome(&loser.output(), Outcome::SubmissionUnknown);
+    assert!(!winner.has_exited());
+    let pending = saved_files(fixture.home.path());
+    assert_eq!(
+        pending.get(Path::new("burn.json.mint")).map(Vec::as_slice),
+        Some(&[][..])
+    );
+
+    fixture.make_origin_unavailable().await;
+    let source_requests = fixture.source.received_requests().await.unwrap().len();
+    let iris_requests = fixture.iris.received_requests().await.unwrap().len();
+    // The winning endpoint is blocked holding the mint reply; the other endpoint shares
+    // the same nonce state and can answer verification without unblocking the send.
+    fixture.verify_at(verify_rpc, false).await;
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+    fixture.verify_at(verify_rpc, true).await;
+    assert!(!winner.has_exited());
+    assert!(matches!(
+        race.reply_release.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
+    drop(winner);
+    release_reply.send(()).unwrap();
+
+    assert_eq!(saved_files(fixture.home.path()), pending);
+    assert_eq!(
+        fixture.source.received_requests().await.unwrap().len(),
+        source_requests
+    );
+    assert_eq!(
+        fixture.iris.received_requests().await.unwrap().len(),
+        iris_requests
+    );
+    assert_eq!(rpc_count(&fixture.source, is_rpc_send).await, 1);
+    assert_eq!(mint_sends().await, 1);
 }
 
 #[tokio::test]
