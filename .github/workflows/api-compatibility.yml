@@ -2,7 +2,7 @@ name: API Compatibility
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, maintenance/9.1]
     types: [opened, synchronize, reopened, labeled, unlabeled]
 
 env:

@@ -6,7 +6,9 @@
 [![Build Status](https://img.shields.io/github/actions/workflow/status/suchapalaver/cctp-rs/ci.yml?branch=main)](https://github.com/suchapalaver/cctp-rs/actions)
 [![REUSE status](https://api.reuse.software/badge/github.com/suchapalaver/cctp-rs)](https://api.reuse.software/info/github.com/suchapalaver/cctp-rs)
 
-A production-ready Rust implementation of Circle's Cross-Chain Transfer Protocol (CCTP), enabling seamless USDC transfers and asset-aware EURC bridge flows across Circle-supported blockchain networks.
+Rust SDK for Circle's Cross-Chain Transfer Protocol (CCTP). Bridge USDC across supported EVM networks and inspect CCTP messages.
+
+> **EURC warning.** Do not use this SDK to approve, burn or transfer EURC. Its USDC messenger is the wrong spender for Circle’s [non-USDC transfer service](https://developers.circle.com/cctp/expanded-assets). See [EURC execution limits](#eurc-execution-limits).
 
 cctp-rs is independently maintained community Rust tooling. It is not official
 Circle software, and protocol currency work is tracked publicly in the
@@ -20,7 +22,7 @@ Circle software, and protocol currency work is tracked publicly in the
 
 - 🚀 **Type-safe** contract interactions using Alloy
 - 🔄 **Bridge SDK** for 21 v2-capable EVM mainnet chains plus 21 USDC
-  testnets, with EURC helpers for Ethereum <-> Base; **protocol parser**
+  testnets, with EURC address metadata for Ethereum and Base. The **protocol parser**
   currently implements all 31 domain IDs in Circle's current CCTP
   domain table
 - 📦 **Builder pattern** for intuitive API usage
@@ -35,9 +37,9 @@ Circle software, and protocol currency work is tracked publicly in the
 cctp-rs has two layers with different coverage. Read both before
 choosing an integration path.
 
-- **Bridge SDK** — `CctpV2Bridge`, `Cctp`, and the `CctpV1` / `CctpV2`
-  traits on `alloy_chains::NamedChain` can burn modeled CCTP assets and
-  relay attestations end-to-end for the chains listed below. These are
+- **Bridge SDK** — Use `CctpV2Bridge` for new burns and relays.
+  Use `Cctp` only for [existing V1 transfers](#cctp-v1-legacy).
+  The V2 chains listed below are
   the chains where `NamedChain::supports_cctp_v2()` returns `true`.
 - **Protocol parser** — `ParsedV2Message`, `ParsedV2MessageSummary`,
   and the `DomainId` enum recognize all 31 domain IDs in Circle's
@@ -69,16 +71,16 @@ Chains returning `true` from `NamedChain::supports_cctp_v2()`:
 
 - **USDC** — asset-aware helpers resolve Circle-published EVM token
   addresses for every bridge-supported v2 chain listed above.
-- **EURC** — modeled for Ethereum <-> Base on mainnet and Sepolia <-> Base
-  Sepolia on testnet, matching Circle's September 2, 2026 CCTP EURC
-  announcement and Circle's EURC contract address table.
+- **EURC** — address metadata for Ethereum, Base and their Sepolia networks.
+  A successful route lookup only confirms the SDK has metadata. See
+  [EURC execution limits](#eurc-execution-limits).
 - **USYC** — represented explicitly as `CctpTransferAsset::Usyc`, but
   rejected by `CctpV2Bridge` today because Circle documents USYC only for
   Ethereum and BNB Smart Chain, while this bridge SDK does not currently
   route BNB Smart Chain.
 
 Prefer `burn_asset`, `approve_asset`, `ensure_asset_approval`, and
-`transfer_asset` when the SDK should validate asset support and resolve
+`transfer_asset` for USDC so the SDK can validate the route and resolve
 token addresses. The raw `burn`, `approve`, `ensure_approval`, and
 `transfer` methods still accept explicit ERC-20 addresses for advanced
 contract workflows.
@@ -170,59 +172,47 @@ successful scheduled check closes the issue. Manual runs leave issues alone.
 Review any differences before refreshing the snapshot and track SDK changes
 separately before advertising new protocol support.
 
-### Asset-aware V2 burns
+### EURC execution limits
 
-```rust
-use cctp_rs::{CctpTransferAsset, CctpV2Bridge, CctpV2Route, CctpError, TransferMode};
-use alloy_chains::NamedChain;
-use alloy_network::Ethereum;
-use alloy_primitives::{Address, U256};
-use alloy_provider::Provider;
+[Circle's EURC guide](https://developers.circle.com/cctp/expanded-assets/quickstarts/transfer-eurc-base-to-arc)
+requires approval of the source token's `TokenManager` and execution through
+`CrossChainTokenService`. This SDK uses `TokenMessengerV2` for USDC. Do not
+pass an EURC address to the raw wrappers or use a USDC allowance check to
+decide whether EURC can be transferred. An approval transaction may succeed
+even if the subsequent transfer cannot. In 9.1.0, even the asset-aware helpers
+can submit requests to the USDC messenger when given EURC.
 
-async fn bridge_eurc_standard<P: Provider<Ethereum> + Clone>(
-    source_provider: P,
-    destination_provider: P,
-    owner: Address,
-    recipient: Address,
-) -> Result<(), CctpError> {
-    let route = CctpV2Route::for_asset(
-        NamedChain::Mainnet,
-        NamedChain::Base,
-        CctpTransferAsset::Eurc,
-    )?;
-    let bridge = CctpV2Bridge::from_route(route)
-        .source_provider(source_provider)
-        .destination_provider(destination_provider)
-        .recipient(recipient)
-        .transfer_mode(TransferMode::Standard)
-        .build();
+In 9.1.1, `CctpV2Bridge` rejects EURC before RPC in its
+allowance, approval, burn and transfer helpers. This includes raw addresses
+recognized as EURC on the source chain. The list is static. Unknown addresses
+and direct contract calls remain the caller's responsibility. Existing EURC
+address lookups still work. [Review existing EURC allowances](https://github.com/suchapalaver/cctp-rs/issues/235).
+Upgrading cannot revoke previous approvals. Use a trusted wallet to
+inspect or revoke them. The bridge also blocks zero-value EURC approvals.
 
-    let amount = U256::from(1_000_000u64); // 1 EURC, 6 decimals
-    bridge
-        .ensure_asset_approval(CctpTransferAsset::Eurc, owner, amount)
-        .await?;
-    let _burn_tx = bridge
-        .burn_asset(CctpTransferAsset::Eurc, amount, owner)
-        .await?;
-
-    Ok(())
-}
-```
-
-Circle's public CCTP fee and allowance endpoints are still documented as
-USDC-specific (`/v2/burn/USDC/fees` and `/v2/fastBurn/USDC/allowance`).
-Accordingly, `create_transfer_fees_url_for_asset(CctpTransferAsset::Eurc)`
-and `calculate_fast_transfer_max_fee_for_asset(CctpTransferAsset::Eurc, ...)`
-return `CctpError::TransferFeeEndpointUnavailable` until Circle publishes an
-EURC Iris fee endpoint. Standard EURC burns can use `TransferMode::Standard`;
-fast EURC burns require callers to supply an externally sourced `max_fee`.
+The USDC fee and Fast Transfer allowance helpers do not implement the
+non-USDC quote and allowance APIs. Supplying a custom `maxFee` cannot change
+the spender, entry contract or fee currency. Track integration in
+[#219](https://github.com/suchapalaver/cctp-rs/issues/219).
 
 ### CCTP v1 (Legacy)
 
-The original v1 chain families (Ethereum, Arbitrum, Base, Optimism,
-Avalanche, Polygon, Unichain) and the six USDC testnets above remain
-supported through `Cctp` and the `CctpV1` trait for backwards
-compatibility. v1 has no Unichain testnet entry.
+[Circle disabled V1 `depositForBurn`](https://developers.circle.com/cctp/migration-from-v1-to-v2)
+on December 1, 2026, except on Noble, which is outside this EVM SDK.
+**Use `CctpV2Route` and `CctpV2Bridge` for new transfers.** Do not approve
+a V1 messenger or submit a V1 burn. The V1 builders still encode
+calldata for compatibility. They do not check on-chain availability.
+
+In this patch line, `CctpV1::is_supported()` reports historical configuration only.
+For an existing burn, keep its original V1 contract addresses and
+[look up its attestation by message hash](#fetching-a-v1-attestation).
+Call the relevant metadata accessor directly. Do not use burn eligibility
+to gate recovery or initiate another burn.
+
+**V1 replacement deadline.** Circle requires any change to the mint
+recipient or destination caller **before January 12, 2027**. See the
+[migration guide](https://developers.circle.com/cctp/migration-from-v1-to-v2)
+for `replaceDepositForBurn`. This deadline applies to replacement only.
 
 ## Quick Start
 
@@ -828,12 +818,6 @@ Check out the [`examples/`](examples/) directory for complete working examples:
 - [`v2_standard_transfer.rs`](examples/v2_standard_transfer.rs) - Standard transfer with finality
 - [`v2_fast_transfer.rs`](examples/v2_fast_transfer.rs) - Fast transfer (<30s settlement)
 - [`testnet_validation.rs`](examples/testnet_validation.rs) - Opt-in funded, chain-configurable testnet transfer harness
-
-### CCTP v1 Examples (Legacy)
-
-- [`basic_bridge.rs`](examples/basic_bridge.rs) - Simple USDC bridge example
-- [`attestation_monitoring.rs`](examples/attestation_monitoring.rs) - Monitor attestation status
-- [`multi_chain.rs`](examples/multi_chain.rs) - Bridge across multiple chains
 
 Start with [offline validation](#integration-validation). The
 [live testnet examples](#live-testnet-testing) require a testnet wallet.

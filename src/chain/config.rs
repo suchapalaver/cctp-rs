@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2025 Semiotic AI, Inc.
+// SPDX-FileCopyrightText: 2027 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -34,7 +35,7 @@ pub trait CctpV1 {
     /// The address of the `MessageTransmitter` contract on the chain
     fn message_transmitter_address(&self) -> Result<Address>;
 
-    /// Check if the chain is supported for CCTP
+    /// Historical V1 configuration only. Circle retired V1 EVM burns.
     fn is_supported(&self) -> bool;
 }
 

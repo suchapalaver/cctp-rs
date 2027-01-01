@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.1.1] - 2027-01-01
+
+### Security
+
+- `CctpV2Bridge` now rejects EURC allowance checks, approvals, burns and
+  transfers before RPC, including known source-chain EURC addresses.
+  Metadata lookups remain available. Direct contract calls and unknown
+  token addresses remain outside this check. **Review existing EURC
+  allowances on the source chain.** Upgrading cannot revoke approvals.
+  See the [safety notice](https://github.com/suchapalaver/cctp-rs/issues/235).
+- The separate [Alloy dependency advisory](https://github.com/suchapalaver/cctp-rs/issues/96)
+  remains unresolved.
+
 ## [9.1.0] - 2026-12-31
 
 ### Changed

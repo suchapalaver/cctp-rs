@@ -9,12 +9,15 @@
 //! This library provides a safe, ergonomic interface for bridging Circle assets
 //! across multiple blockchain networks using Circle's CCTP infrastructure.
 //!
+//! **EURC is metadata only.** Do not approve or send EURC through the USDC
+//! messenger. See the [safety notice](https://github.com/suchapalaver/cctp-rs/issues/235).
+//!
 //! ## Choosing an API
 //!
 //! | Task                                                | Type                                |
 //! |-----------------------------------------------------|-------------------------------------|
-//! | Bridge USDC or asset-modeled EURC (recommended)     | [`CctpV2Bridge`]                    |
-//! | Bridge USDC on a v1-only legacy chain               | [`Cctp`]                            |
+//! | Bridge USDC                                        | [`CctpV2Bridge`]                    |
+//! | Inspect an existing V1 burn                         | [`Cctp`]                            |
 //! | Self-relay safely against permissionless relayers   | [`CctpV2Bridge::mint_if_needed`]    |
 //! | Wait for any relayer (cheapest happy path)          | [`CctpV2Bridge::wait_for_receive_with_policy`] |
 //! | Inspect a v2 message as serializable JSON           | [`ParsedV2MessageSummary`]          |
@@ -55,7 +58,12 @@
 //! # }
 //! ```
 //!
-//! ## Quick Start (V1, legacy v1-only chains)
+//! ## Inspect an existing V1 transfer
+//!
+//! [Circle disabled V1 burns on EVM chains](https://developers.circle.com/cctp/migration-from-v1-to-v2)
+//! on December 1, 2026. Use [`CctpV2Bridge`] for new transfers. Existing V1
+//! burns still use V1 contracts and message hashes. Circle requires changes
+//! to a V1 mint recipient or destination caller before January 12, 2027.
 //!
 //! ```rust,no_run
 //! use cctp_rs::{Cctp, CctpError, PollingConfig};
@@ -115,7 +123,7 @@
 //! ## Public API
 //!
 //! - [`AttestationResponse`] and [`AttestationStatus`] - Circle's Iris API attestation types
-//! - [`Cctp`] and [`CctpV2Bridge`] - Core CCTP bridge implementations for v1 and v2
+//! - [`Cctp`] and [`CctpV2Bridge`] - V1 transfer lookup and V2 bridging, respectively
 //! - [`CctpV1`] and [`CctpV2`] - Traits for chain-specific configurations
 //! - [`PollingConfig`] - Configuration for attestation polling behavior
 //! - [`TransferMode`] - Selects which v2 burn variant (standard / fast / with hook) the bridge sends
