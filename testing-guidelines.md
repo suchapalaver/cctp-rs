@@ -35,7 +35,9 @@ scheme, host, path and query instead of searching the serialized URL.
 
 The required Clippy check rejects `str::contains`, `str::starts_with`, and
 `str::ends_with` via `clippy.toml`, including on `String` and across multiline
-assertions. Collection membership such as `Vec::contains` is unaffected.
+assertions in the targets Clippy checks. Rustdoc examples still need review;
+CI does not run Clippy over their bodies. Collection membership such as
+`Vec::contains` is unaffected.
 An actual text contract (for example, a credential must not appear anywhere
 in a diagnostic) or intentional production text parsing can use a narrowly
 scoped `#[expect(clippy::disallowed_methods, reason = "...")]`. Prefer exact

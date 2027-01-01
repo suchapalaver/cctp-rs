@@ -79,15 +79,11 @@ impl IrisEndpoint {
 
 pub async fn run(finality: FinalityThreshold) -> ExitCode {
     dotenvy::dotenv().ok();
-    run_cli(finality, env::args_os().skip(1), IrisEndpoint::Sandbox).await
+    report_result(validate(finality, env::args_os().skip(1), &IrisEndpoint::Sandbox).await)
 }
 
-pub(crate) async fn run_cli(
-    finality: FinalityThreshold,
-    args: impl Iterator<Item = OsString>,
-    iris: IrisEndpoint,
-) -> ExitCode {
-    match validate(finality, args, &iris).await {
+fn report_result(result: Result<(), FundedV2Error>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Provider errors may contain credential-bearing URLs or raw RPC payloads.
