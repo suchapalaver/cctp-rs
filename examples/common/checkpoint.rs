@@ -67,13 +67,24 @@ impl BurnCheckpoint {
     ) -> Result<B256, FundedV2Error> {
         let path = evidence_path(checkpoint);
         let nonce = validated_nonce(route, canonical)?;
-        // Legacy checkpoints may already have a recorded mint for a different nonce.
+        // Reject a conflicting recorded mint, or an open error that prevents checking for one.
         MintJournal::for_checkpoint(checkpoint, self.burn, nonce).check_evidence_identity()?;
         match self.load_saved_nonce(checkpoint, route) {
             Ok(saved) => return sync_matching_nonce(&path, saved, nonce),
             Err(FundedV2Error::ReceiptEvidenceMissing) => (),
             Err(error) => return Err(error),
         }
+        self.publish_evidence(checkpoint, route, canonical, nonce)
+    }
+
+    fn publish_evidence(
+        &self,
+        checkpoint: &Path,
+        route: CctpV2Route,
+        canonical: &[u8],
+        nonce: B256,
+    ) -> Result<B256, FundedV2Error> {
+        let path = evidence_path(checkpoint);
         let evidence = ReceiptEvidence {
             burn: *self,
             message_hash: keccak256(canonical),
@@ -209,5 +220,61 @@ mod tests {
         ));
         assert_eq!(saved.load_saved_nonce(&path, route).unwrap(), nonce);
         assert_eq!(std::fs::read(evidence_path(&path)).unwrap(), original);
+    }
+
+    #[rstest::rstest]
+    #[case::same_nonce(false)]
+    #[case::different_nonces(true)]
+    fn concurrent_publishers_cannot_replace_evidence(#[case] different_nonces: bool) {
+        use std::{sync::Barrier, thread};
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("burn.json");
+        let route = testnet_route(NamedChain::Sepolia, NamedChain::BaseSepolia).unwrap();
+        let saved = BurnCheckpoint {
+            source: 11_155_111,
+            destination: 84_532,
+            owner: Address::ZERO,
+            burn: TxHash::repeat_byte(1),
+        };
+        let mut first = ATTESTED_MESSAGE;
+        first[11] = 6; // Base domain
+        let mut second = first;
+        second[375] = 1; // Distinguish the records even if the nonce is the same.
+        if different_nonces {
+            second[12] ^= 0x42;
+        }
+        let ready = Barrier::new(2);
+        let publish = |message| {
+            let nonce = validated_nonce(route, message).unwrap();
+            ready.wait();
+            // Both writers have taken the missing-evidence branch. Neither may clobber the winner.
+            saved.publish_evidence(&path, route, message, nonce)
+        };
+        let (a, b) = thread::scope(|scope| {
+            let a = scope.spawn(|| publish(&first));
+            let b = scope.spawn(|| publish(&second));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let winner = saved.load_saved_nonce(&path, route).unwrap();
+        let bytes = std::fs::read(evidence_path(&path)).unwrap();
+        let record: ReceiptEvidence = serde_json::from_slice(&bytes).unwrap();
+        if different_nonces {
+            match (a, b) {
+                (Ok(nonce), Err(FundedV2Error::ReceiptEvidenceMismatch)) => {
+                    assert_eq!(winner, nonce);
+                    assert_eq!(record.message.as_ref(), first);
+                }
+                (Err(FundedV2Error::ReceiptEvidenceMismatch), Ok(nonce)) => {
+                    assert_eq!(winner, nonce);
+                    assert_eq!(record.message.as_ref(), second);
+                }
+                results => panic!("expected one publisher and one conflict, got {results:?}"),
+            }
+        } else {
+            assert_eq!((a.unwrap(), b.unwrap()), (winner, winner));
+            assert!([first.as_slice(), second.as_slice()].contains(&record.message.as_ref()));
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 }

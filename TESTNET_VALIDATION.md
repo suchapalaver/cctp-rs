@@ -82,8 +82,10 @@ fresh attestation data before deciding whether to submit.
 
 `verify` uses the saved route, the `.receipt` file, and the destination RPC
 settings. It doesn't need a key, a source RPC URL, or Iris, and it doesn't
-write files or submit transactions. Keep the checkpoint and its sidecars
-together and use the same paths. A positive result means the configured
+write files or submit transactions. Use the original checkpoint path. Do not
+resume from a copy, hard link, or file symlink: sidecar names are derived from
+the supplied path, and another name can miss the original mint journal. A
+positive result means the configured
 destination RPC reported the exact nonce as used, not that the transfer was
 finalized or that a particular wallet minted it. Destination-only verification
 cannot detect a later source-chain reorg.
@@ -98,7 +100,10 @@ EXECUTE_TRANSFER=false cargo run --locked --example testnet_validation -- record
 
 If the evidence is corrupt, or the newly attested nonce conflicts with saved
 evidence or a recorded mint, stop and check the original transaction and route
-first. Neither command overwrites a conflicting record. To
+first. Neither command overwrites a conflicting record. If the mint journal
+cannot be opened (other than when it is absent), `resume` and `record-evidence`
+stop before any destination nonce check or mint. `verify` does not read the
+journal and can still report receipt when the saved evidence is valid. To
 recover from a damaged evidence file, archive only that file and rerun
 `record-evidence` after verifying the burn. Never remove the mint journal to
 force a retry. A checksum detects corruption; these are still trusted local

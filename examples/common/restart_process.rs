@@ -62,6 +62,8 @@ enum Outcome {
     PreparationFailed,
     ContractFailed,
     JournalExists,
+    JournalUnavailable,
+    WrongDestinationNetwork,
     EvidenceExists,
     EvidenceMissing,
     EvidenceInvalid,
@@ -80,6 +82,12 @@ impl From<&Result<(), FundedV2Error>> for Outcome {
             Err(FundedV2Error::MintPreparationFailed) => Self::PreparationFailed,
             Err(FundedV2Error::Cctp(CctpError::Contract(_))) => Self::ContractFailed,
             Err(FundedV2Error::CheckpointMintJournalExists) => Self::JournalExists,
+            Err(FundedV2Error::MintJournalUnavailable) => Self::JournalUnavailable,
+            Err(FundedV2Error::WrongNetwork {
+                chain: alloy_chains::NamedChain::BaseSepolia,
+                expected: 84_532,
+                actual: 11_155_111,
+            }) => Self::WrongDestinationNetwork,
             Err(FundedV2Error::CheckpointReceiptEvidenceExists) => Self::EvidenceExists,
             Err(FundedV2Error::ReceiptEvidenceMissing) => Self::EvidenceMissing,
             Err(FundedV2Error::ReceiptEvidenceInvalid) => Self::EvidenceInvalid,
@@ -634,6 +642,33 @@ async fn legacy_mint_nonce_conflict_prevents_saving_receipt_evidence() {
     fixture.assert_sends(1, 0).await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_mint_journal_blocks_resume_but_not_verification() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture.run("record-evidence", Outcome::Success).await;
+    let files = saved_files(fixture.home.path());
+    let journal = fixture.home.path().join("burn.json.mint");
+    let target = Path::new("burn.json.mint");
+    // A self-referential symlink forces a real open error even as root.
+    std::os::unix::fs::symlink(target, &journal).unwrap();
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+
+    fixture
+        .run("record-evidence", Outcome::JournalUnavailable)
+        .await;
+    fixture.run("resume", Outcome::JournalUnavailable).await;
+    assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 0);
+    fixture.make_origin_unavailable().await;
+    fixture.verify(true).await;
+    fixture.assert_sends(1, 0).await;
+    assert_eq!(fs::read_link(&journal).unwrap(), target);
+    for (path, original) in files {
+        assert_eq!(fs::read(fixture.home.path().join(path)).unwrap(), original);
+    }
+}
+
 #[rstest::rstest]
 #[case::torn("torn", Outcome::EvidenceInvalid)]
 #[case::bad_checksum("checksum", Outcome::EvidenceInvalid)]
@@ -700,6 +735,40 @@ async fn verify_fails_closed_when_destination_status_is_unavailable(#[case] inva
     let checkpoint = saved_files(fixture.home.path());
     fixture.run("verify", Outcome::ContractFailed).await;
     assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(saved_files(fixture.home.path()), checkpoint);
+    fixture.assert_sends(1, 0).await;
+}
+
+#[tokio::test]
+async fn verify_rejects_the_wrong_destination_network_before_reading_the_nonce() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture.run("record-evidence", Outcome::Success).await;
+    fixture.make_origin_unavailable().await;
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(|request: &Request| {
+            let req: Value = request.body_json().unwrap();
+            assert_eq!(req["method"], "eth_chainId");
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0", "id": req["id"], "result": "0xaa36a7", // Sepolia
+            }))
+        })
+        .with_priority(1)
+        .mount(&fixture.dest)
+        .await;
+    let checkpoint = saved_files(fixture.home.path());
+    let before = fixture.dest.received_requests().await.unwrap().len();
+    fixture
+        .run("verify", Outcome::WrongDestinationNetwork)
+        .await;
+    let requests = fixture.dest.received_requests().await.unwrap();
+    let methods: Vec<_> = requests[before..]
+        .iter()
+        .map(|request| request.body_json::<Value>().unwrap()["method"].clone())
+        .collect();
+    assert_eq!(methods, [json!("eth_chainId")]);
     assert_eq!(saved_files(fixture.home.path()), checkpoint);
     fixture.assert_sends(1, 0).await;
 }
