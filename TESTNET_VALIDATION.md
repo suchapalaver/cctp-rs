@@ -133,6 +133,21 @@ inspect the source wallet and transaction history before taking any action.
 Do not repeat the burn. A live run can pass if a third party relays first;
 that does not verify that this wallet signed a destination mint.
 
+### Reproduce the directory-sync failure without funded endpoints
+
+On Linux with `strace` and permission to trace child processes, run the local
+fault test below. It uses loopback mocks and no real keys or funds:
+
+```sh
+cargo test --locked --example testnet_validation \
+  common::restart_process::resume_requires_directory_sync_even_if_receipt_is_already_visible \
+  -- --ignored --exact
+```
+
+The test injects `EIO` into the directory `fsync` after `.receipt` is visible,
+then injects it again on retry. Neither failure permits mint preparation or
+broadcast. This tests error handling, not power-loss durability.
+
 ## Interpret the result
 
 - The Fast example checks the global Iris allowance before approval and quotes

@@ -325,7 +325,10 @@ impl Fixture {
     }
 
     fn command(&self, phase: &str) -> Command {
-        let mut command = Command::new(env::current_exe().unwrap());
+        self.child_command(Command::new(env::current_exe().unwrap()), phase)
+    }
+
+    fn child_command(&self, mut command: Command, phase: &str) -> Command {
         let writes = matches!(phase, "burn-only" | "resume");
         command
             .args([
@@ -854,6 +857,72 @@ async fn resume_cannot_start_a_mint_if_receipt_publication_fails() {
     fixture.make_origin_unavailable().await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
     fixture.verify(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires strace and ptrace access for real directory fsync fault injection"]
+async fn resume_requires_directory_sync_even_if_receipt_is_already_visible() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    let traces = tempfile::tempdir().unwrap();
+    let trace_path = traces.path().join("fsync.log");
+    let directory = fixture.home.path().canonicalize().unwrap();
+    let checkpoint = directory.join("burn.json");
+    let evidence = directory.join("burn.json.receipt");
+    let journal = directory.join("burn.json.mint");
+    let original_checkpoint = fs::read(&checkpoint).unwrap();
+    let mut original_evidence = None;
+
+    // First resume syncs the staged file before the directory. The next finds the published
+    // record already visible and must still sync its directory before trusting it for resume.
+    for occurrence in [2, 1] {
+        let before = fixture.dest.received_requests().await.unwrap().len();
+        let mut strace = Command::new("strace");
+        strace
+            .args(["-f", "-y", "-e", "trace=fsync", "-e"])
+            .arg(format!("inject=fsync:error=EIO:when={occurrence}"))
+            .arg("-o")
+            .arg(&trace_path)
+            .arg("--")
+            .arg(env::current_exe().unwrap());
+        let child = fixture.child_command(strace, "resume").spawn().unwrap();
+        expect_exit(child, Outcome::EvidenceWriteFailed).await;
+
+        // Check the injected failure hit the directory descriptor, not the staged file.
+        let trace = fs::read_to_string(&trace_path).unwrap();
+        let faulted_paths: Vec<_> = trace
+            .lines()
+            .filter(|line| line.split_ascii_whitespace().last() == Some("(INJECTED)"))
+            .map(|line| {
+                let (_, fd) = line.split_once("fsync(").unwrap();
+                let (_, path) = fd.split_once('<').unwrap();
+                Path::new(path.split_once('>').unwrap().0)
+            })
+            .collect();
+        assert_eq!(faulted_paths, [directory.as_path()], "{trace}");
+        let requests = fixture.dest.received_requests().await.unwrap();
+        let methods: Vec<_> = requests[before..]
+            .iter()
+            .map(|request| request.body_json::<Value>().unwrap()["method"].clone())
+            .collect();
+        assert_eq!(methods, [json!("eth_chainId")]);
+        fixture.assert_sends(1, 0).await;
+        assert!(!journal.exists());
+        assert_eq!(fs::read(&checkpoint).unwrap(), original_checkpoint);
+        let published = fs::read(&evidence).unwrap();
+        if let Some(original) = &original_evidence {
+            assert_eq!(&published, original);
+        } else {
+            original_evidence = Some(published);
+        }
+    }
+
+    fixture.verify(false).await;
+    assert!(!journal.exists());
+    fixture.interrupt_after_hash_saved().await;
+    fixture.assert_one_send_per_chain().await;
+    assert_eq!(fs::read(evidence).unwrap(), original_evidence.unwrap());
 }
 
 #[rstest::rstest]
