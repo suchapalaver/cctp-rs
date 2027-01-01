@@ -41,11 +41,23 @@ struct SubmittedMint {
 }
 
 impl MintJournal {
-    pub(super) fn for_checkpoint(path: &Path, burn: TxHash, nonce: B256) -> Self {
-        let mut name = path.as_os_str().to_owned();
+    fn path_for(checkpoint: &Path) -> PathBuf {
+        let mut name = checkpoint.as_os_str().to_owned();
         name.push(".mint");
+        name.into()
+    }
+
+    pub(super) fn ensure_absent_for(checkpoint: &Path) -> Result<(), FundedV2Error> {
+        match std::fs::symlink_metadata(Self::path_for(checkpoint)) {
+            Ok(_) => Err(FundedV2Error::CheckpointMintJournalExists),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(FundedV2Error::MintJournalUnavailable),
+        }
+    }
+
+    pub(super) fn for_checkpoint(path: &Path, burn: TxHash, nonce: B256) -> Self {
         Self {
-            path: name.into(),
+            path: Self::path_for(path),
             burn,
             nonce,
         }

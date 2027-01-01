@@ -9,8 +9,8 @@ use std::{
     env, fs,
     process::{Child, Command, ExitCode, Output, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        Arc,
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -43,13 +43,12 @@ sol! {
 
 const KEY: &str = "0x0000000000000000000000000000000000000000000000000000000000000001";
 const BURN: TxHash = TxHash::repeat_byte(0x33);
-const MINT: TxHash = TxHash::repeat_byte(0x44);
 const NONCE: B256 = B256::repeat_byte(0x77);
 const ATTESTATION: [u8; 65] = [0xa5; 65];
 const TIMEOUT: Duration = Duration::from_secs(12);
 const PENDING: u8 = 0;
 const REVERTED: u8 = 1;
-const SETTLED: u8 = 2;
+const INCLUDED: u8 = 2;
 
 #[tokio::test]
 #[ignore = "spawned only by restart process scenarios"]
@@ -80,6 +79,9 @@ async fn run_cli_child() {
 enum MintReply {
     Hash,
     AmbiguousError,
+    WrongHash,
+    RelayerWins,
+    RelayerWinsDuringEstimate,
     DelayedHash,
 }
 
@@ -88,8 +90,12 @@ struct Fixture {
     source: MockServer,
     dest: MockServer,
     iris: MockServer,
-    state: Arc<AtomicU8>,
-    mint_received: Arc<AtomicBool>,
+    receipt_status: Arc<AtomicU8>,
+    nonce_used: Arc<AtomicBool>,
+    nonce_reads: Arc<AtomicUsize>,
+    fail_nonce_read: Arc<AtomicUsize>,
+    fail_estimate: Arc<AtomicBool>,
+    received_mint: Arc<Mutex<Option<TxHash>>>,
 }
 
 impl Fixture {
@@ -120,17 +126,27 @@ impl Fixture {
             )
             .mount(&iris)
             .await;
-        let state = Arc::new(AtomicU8::new(PENDING));
-        let mint_received = Arc::new(AtomicBool::new(false));
+        let receipt_status = Arc::new(AtomicU8::new(PENDING));
+        let nonce_used = Arc::new(AtomicBool::new(false));
+        let nonce_reads = Arc::new(AtomicUsize::new(0));
+        let fail_nonce_read = Arc::new(AtomicUsize::new(0));
+        let fail_estimate = Arc::new(AtomicBool::new(false));
+        let received_mint = Arc::new(Mutex::new(None));
         let journal = home.path().join("burn.json.mint");
         for (server, is_source) in [(&source, true), (&dest, false)] {
             let log = log.clone();
             let journal = journal.clone();
-            let dest_state = state.clone();
-            let mint_received = mint_received.clone();
+            let receipt_status = receipt_status.clone();
+            let nonce_used = nonce_used.clone();
+            let nonce_reads = nonce_reads.clone();
+            let fail_nonce_read = fail_nonce_read.clone();
+            let fail_estimate = fail_estimate.clone();
+            let received_mint = received_mint.clone();
             Mock::given(method("POST")).and(path("/")).respond_with(move |request: &Request| {
                 let req: Value = request.body_json().unwrap();
-                let status = dest_state.load(Ordering::Relaxed);
+                let rpc_error = |message: &str| ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": message},
+                }));
                 let params = &req["params"];
                 let mut reply = json!({"jsonrpc": "2.0", "id": req["id"]});
                 reply["result"] = match req["method"].as_str().unwrap() {
@@ -138,6 +154,13 @@ impl Fixture {
                     "eth_getTransactionCount" => json!("0x0"),
                     "eth_getBalance" => json!("0x1000000000000000"),
                     "eth_blockNumber" => json!("0x1"),
+                    "eth_estimateGas" if !is_source && matches!(mint_reply, MintReply::RelayerWinsDuringEstimate) => {
+                        nonce_used.store(true, Ordering::Relaxed);
+                        return rpc_error("execution reverted: nonce already used");
+                    }
+                    "eth_estimateGas" if !is_source && fail_estimate.load(Ordering::Relaxed) => {
+                        return rpc_error("temporary gas estimation failure");
+                    }
                     "eth_estimateGas" => json!("0x100000"),
                     "eth_feeHistory" => json!({"oldestBlock": "0x1", "baseFeePerGas": ["0x10", "0x10"],
                         "gasUsedRatio": [0.5], "reward": [["0x1"]]}),
@@ -147,7 +170,12 @@ impl Fixture {
                         if call["to"] == json!(TRANSMITTER) {
                             assert!(!is_source);
                             assert_eq!(input, &hex::encode_prefixed(usedNoncesCall { nonce: NONCE }.abi_encode()));
-                            json!(format!("0x{:064x}", u8::from(status == SETTLED)))
+                            let used = nonce_used.load(Ordering::Relaxed);
+                            let read = nonce_reads.fetch_add(1, Ordering::Relaxed) + 1;
+                            if read == fail_nonce_read.load(Ordering::Relaxed) {
+                                return rpc_error("temporary nonce read failure");
+                            }
+                            json!(format!("0x{:064x}", u8::from(used)))
                         } else {
                             assert!(matches!(input.as_str().unwrap().get(..10), Some("0x70a08231" | "0xdd62ed3e")));
                             json!(format!("0x{:064x}", 1_000_000_u64))
@@ -158,16 +186,18 @@ impl Fixture {
                         receipt(BURN, owner, "0x1", vec![log.clone()])
                     }
                     "eth_getTransactionReceipt" => {
-                        assert_eq!(params, &json!([MINT]));
-                        match status {
+                        let mint = received_mint.lock().unwrap().expect("mint was submitted");
+                        assert_eq!(params, &json!([mint]));
+                        match receipt_status.load(Ordering::Relaxed) {
                             PENDING => Value::Null,
-                            REVERTED => receipt(MINT, owner, "0x0", vec![]),
-                            _ => receipt(MINT, owner, "0x1", vec![]),
+                            REVERTED => receipt(mint, owner, "0x0", vec![]),
+                            _ => receipt(mint, owner, "0x1", vec![]),
                         }
                     }
                     "eth_sendRawTransaction" => {
                         let wire = hex::decode(params[0].as_str().unwrap()).unwrap();
                         let tx = TxEnvelope::decode_2718(&mut wire.as_slice()).unwrap();
+                        assert_eq!(tx.chain_id(), Some(if is_source { 11_155_111 } else { 84_532 }));
                         if is_source {
                             assert_eq!(tx.to(), Some(MESSENGER));
                             assert_eq!(tx.input().as_ref(), depositForBurnCall {
@@ -183,14 +213,20 @@ impl Fixture {
                             }.abi_encode());
                             // The write intent must already be visible when the RPC receives the send.
                             assert!(fs::read(&journal).unwrap().is_empty());
-                            mint_received.store(true, Ordering::Release);
+                            let mint = *tx.tx_hash();
+                            *received_mint.lock().unwrap() = Some(mint);
                             match mint_reply {
-                                MintReply::Hash => json!(MINT),
-                                MintReply::AmbiguousError => return ResponseTemplate::new(200).set_body_json(json!({"jsonrpc":"2.0", "id": req["id"],
-                                    "error": {"code": -32000, "message": "submission outcome unavailable"}})),
+                                MintReply::Hash => json!(mint),
+                                MintReply::WrongHash => json!(TxHash::repeat_byte(0xff)),
+                                MintReply::RelayerWinsDuringEstimate => panic!("must not send after failed estimation"),
+                                MintReply::AmbiguousError => return rpc_error("submission outcome unavailable"),
+                                MintReply::RelayerWins => {
+                                    nonce_used.store(true, Ordering::Relaxed);
+                                    return rpc_error("execution reverted: nonce already used");
+                                }
                                 MintReply::DelayedHash => return ResponseTemplate::new(200)
                                     .set_delay(TIMEOUT * 3)
-                                    .set_body_json(json!({"jsonrpc":"2.0", "id":req["id"], "result": MINT})),
+                                    .set_body_json(json!({"jsonrpc":"2.0", "id":req["id"], "result": mint})),
                             }
                         }
                     }
@@ -205,8 +241,12 @@ impl Fixture {
             source,
             dest,
             iris,
-            state,
-            mint_received,
+            receipt_status,
+            nonce_used,
+            nonce_reads,
+            fail_nonce_read,
+            fail_estimate,
+            received_mint,
         }
     }
 
@@ -242,30 +282,37 @@ impl Fixture {
     }
 
     async fn run(&self, phase: &str, succeeds: bool, expected: &str) {
-        let mut child = self.spawn(phase);
-        let done = wait_until(|| child.try_wait().unwrap().is_some()).await;
-        if !done {
-            let _ = child.kill();
+        expect_exit(self.spawn(phase), succeeds, expected).await;
+    }
+
+    async fn resume_waiting_at(&self, milestone: &str, reached: impl Fn() -> bool) -> Child {
+        let mut child = self.spawn("resume");
+        let done = wait_until(|| child.try_wait().unwrap().is_some() || reached()).await;
+        if done && child.try_wait().unwrap().is_none() && reached() {
+            return child;
         }
+        let _ = child.kill();
         let output = child.wait_with_output().unwrap();
-        let text = output_text(&output);
-        assert!(done, "{phase} timed out: {text}");
-        assert_eq!(output.status.success(), succeeds, "{phase}: {text}");
-        assert!(text.contains(expected), "{phase}: {text}");
+        panic!("resume did not reach {milestone}: {}", output_text(&output));
     }
 
     async fn interrupt_resume_at(&self, milestone: &str, reached: impl Fn() -> bool) {
-        let mut child = self.spawn("resume");
-        let done = wait_until(|| child.try_wait().unwrap().is_some() || reached()).await;
-        let reached = done && child.try_wait().unwrap().is_none() && reached();
-        let killed = child.kill();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            reached,
-            "resume did not reach {milestone}: {}",
-            output_text(&output)
-        );
-        killed.unwrap();
+        let mut child = self.resume_waiting_at(milestone, reached).await;
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+
+    async fn interrupt_after_hash_saved(&self) {
+        let journal = self.home.path().join("burn.json.mint");
+        self.interrupt_resume_at("recorded mint hash", || {
+            let Some(mint) = *self.received_mint.lock().unwrap() else {
+                return false;
+            };
+            fs::read_to_string(&journal).is_ok_and(|data| {
+                serde_json::from_str::<Value>(&data).is_ok_and(|v| v["mint"] == json!(mint))
+            })
+        })
+        .await;
     }
 
     async fn burn_once(&self) {
@@ -275,7 +322,14 @@ impl Fixture {
     }
 
     async fn assert_one_send_per_chain(&self) {
-        for (chain, server) in [("source", &self.source), ("destination", &self.dest)] {
+        self.assert_sends(1, 1).await;
+    }
+
+    async fn assert_sends(&self, source_sends: usize, destination_sends: usize) {
+        for (chain, server, expected) in [
+            ("source", &self.source, source_sends),
+            ("destination", &self.dest, destination_sends),
+        ] {
             let sends = server
                 .received_requests()
                 .await
@@ -289,9 +343,21 @@ impl Fixture {
                     })
                 })
                 .count();
-            assert_eq!(sends, 1, "{chain} RPC write count");
+            assert_eq!(sends, expected, "{chain} RPC write count");
         }
     }
+}
+
+async fn expect_exit(mut child: Child, succeeds: bool, expected: &str) {
+    let done = wait_until(|| child.try_wait().unwrap().is_some()).await;
+    if !done {
+        let _ = child.kill();
+    }
+    let output = child.wait_with_output().unwrap();
+    let text = output_text(&output);
+    assert!(done, "child timed out: {text}");
+    assert_eq!(output.status.success(), succeeds, "{text}");
+    assert!(text.contains(expected), "{text}");
 }
 
 async fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
@@ -321,38 +387,127 @@ fn output_text(output: &Output) -> String {
 async fn restart_tracks_pending_mint_without_resending() {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    let journal = fixture.home.path().join("burn.json.mint");
-    fixture
-        .interrupt_resume_at("recorded mint hash", || {
-            fs::read_to_string(&journal).is_ok_and(|data| {
-                serde_json::from_str::<Value>(&data).is_ok_and(|v| v["mint"] == json!(MINT))
-            })
-        })
-        .await;
+    fixture.interrupt_after_hash_saved().await;
 
     fixture
         .run("resume", false, "is pending or not visible")
         .await;
-    fixture.state.store(REVERTED, Ordering::Relaxed);
+    fixture.receipt_status.store(REVERTED, Ordering::Relaxed);
     fixture
         .run("resume", false, "reverted; no automatic resubmission")
         .await;
-    fixture.state.store(SETTLED, Ordering::Relaxed);
+    fixture.receipt_status.store(INCLUDED, Ordering::Relaxed);
+    let reads_before = fixture.nonce_reads.load(Ordering::Relaxed);
+    // A successful receipt is not settlement: the process must still be polling the unused nonce.
+    let waiting = fixture
+        .resume_waiting_at("nonce polling after a successful receipt", || {
+            fixture.nonce_reads.load(Ordering::Relaxed) >= reads_before + 2
+        })
+        .await;
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+    expect_exit(waiting, true, "PASSED").await;
     fixture.run("resume", true, "AlreadyRelayed").await;
     fixture.run("verify", true, "AlreadyRelayed").await;
     fixture.assert_one_send_per_chain().await;
 }
 
+#[rstest::rstest]
+#[case::second_nonce_read(false)]
+#[case::gas_estimation(true)]
 #[tokio::test]
-async fn restart_does_not_retry_an_ambiguous_submission() {
-    let fixture = Fixture::new(MintReply::AmbiguousError).await;
+async fn restart_can_retry_a_failure_known_to_precede_broadcast(#[case] estimate: bool) {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    if estimate {
+        fixture.fail_estimate.store(true, Ordering::Relaxed);
+    } else {
+        fixture.fail_nonce_read.store(2, Ordering::Relaxed);
+    }
+    let expected = if estimate {
+        "could not prepare the destination mint; no mint was submitted"
+    } else {
+        "Contract call failed"
+    };
+    fixture.run("resume", false, expected).await;
+    assert!(fixture.received_mint.lock().unwrap().is_none());
+    assert!(
+        !fixture.home.path().join("burn.json.mint").exists(),
+        "a failed preflight must not arm the journal"
+    );
+
+    fixture.fail_estimate.store(false, Ordering::Relaxed);
+    fixture.interrupt_after_hash_saved().await;
+    fixture.assert_one_send_per_chain().await;
+}
+
+#[rstest::rstest]
+#[case::send_error(MintReply::AmbiguousError)]
+#[case::wrong_returned_hash(MintReply::WrongHash)]
+#[tokio::test]
+async fn restart_does_not_retry_an_ambiguous_submission(#[case] reply: MintReply) {
+    let fixture = Fixture::new(reply).await;
     fixture.burn_once().await;
     for _ in 0..2 {
         fixture
             .run("resume", false, "mint submission outcome unknown")
             .await;
     }
+    assert!(fs::read(fixture.home.path().join("burn.json.mint"))
+        .unwrap()
+        .is_empty());
     fixture.assert_one_send_per_chain().await;
+}
+
+#[tokio::test]
+async fn failed_send_can_only_be_overruled_by_observed_receipt() {
+    let fixture = Fixture::new(MintReply::RelayerWins).await;
+    fixture.burn_once().await;
+    fixture.run("resume", true, "AlreadyRelayed").await;
+    fixture.run("verify", true, "AlreadyRelayed").await;
+    fixture.assert_one_send_per_chain().await;
+}
+
+#[tokio::test]
+async fn relayer_winning_during_preparation_does_not_arm_or_send() {
+    let fixture = Fixture::new(MintReply::RelayerWinsDuringEstimate).await;
+    fixture.burn_once().await;
+    fixture.run("resume", true, "AlreadyRelayed").await;
+    assert!(!fixture.home.path().join("burn.json.mint").exists());
+    fixture.assert_sends(1, 0).await;
+}
+
+#[tokio::test]
+async fn orphaned_mint_journal_blocks_a_new_burn() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    let journal = fixture.home.path().join("burn.json.mint");
+    fs::write(&journal, b"old attempt").unwrap();
+    fixture
+        .run("burn-only", false, "a mint journal already exists")
+        .await;
+    assert_eq!(fs::read(journal).unwrap(), b"old attempt");
+    assert!(!fixture.home.path().join("burn.json").exists());
+    fixture.assert_sends(0, 0).await;
+}
+
+#[tokio::test]
+async fn verify_unused_nonce_does_not_prepare_or_submit() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture
+        .run("verify", false, "destination has not confirmed receipt")
+        .await;
+    assert!(!fixture.home.path().join("burn.json.mint").exists());
+    assert!(!fixture
+        .dest
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .any(|req| {
+            req.body_json::<Value>()
+                .is_ok_and(|req| req["method"] == "eth_estimateGas")
+        }));
+    fixture.assert_sends(1, 0).await;
 }
 
 #[tokio::test]
@@ -361,7 +516,7 @@ async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
     fixture.burn_once().await;
     fixture
         .interrupt_resume_at("validated mint request at the RPC", || {
-            fixture.mint_received.load(Ordering::Acquire)
+            fixture.received_mint.lock().unwrap().is_some()
         })
         .await;
     assert!(fs::read(fixture.home.path().join("burn.json.mint"))
@@ -371,7 +526,7 @@ async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
     fixture
         .run("resume", false, "mint submission outcome unknown")
         .await;
-    fixture.state.store(SETTLED, Ordering::Relaxed);
+    fixture.nonce_used.store(true, Ordering::Relaxed);
     fixture.run("verify", true, "AlreadyRelayed").await;
     fixture.assert_one_send_per_chain().await;
 }

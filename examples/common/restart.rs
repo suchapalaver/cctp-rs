@@ -6,15 +6,15 @@ use std::{
     ffi::OsString,
     fs::File,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use alloy_network::EthereumWallet;
-use alloy_primitives::{keccak256, Address, TxHash};
-use alloy_provider::Provider;
+use alloy_primitives::{keccak256, Address, Bytes, TxHash};
 use alloy_rpc_types::TransactionReceipt;
 use cctp_rs::{
-    AttestationBytes, CctpError, CctpV2, CctpV2Bridge, MintResult, ParsedV2Message, PollingConfig,
-    V2BurnSelector,
+    AttestationBytes, CctpError, CctpV2, CctpV2Bridge, MessageTransmitterV2Contract,
+    ParsedV2Message, PollingConfig, V2BurnSelector, DEFAULT_TIMEOUT_SECS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +24,8 @@ use super::restart_policy::{
     after_journal, after_nonce, check_recorded_receipt, MintAction, NonceAction, RecoveryMode,
 };
 use super::{
-    confirm_destination, confirm_source, connect_route, read_signer, sync_json_record, IrisEndpoint,
+    confirm_destination, confirm_source, connect_route, read_signer, sync_json_record,
+    IrisEndpoint, TestnetProvider,
 };
 
 pub(super) enum Phase {
@@ -64,6 +65,7 @@ struct BurnCheckpoint {
 }
 
 pub(super) fn reserve_checkpoint(path: &Path) -> Result<File, FundedV2Error> {
+    MintJournal::ensure_absent_for(path)?;
     File::create_new(path).map_err(|_| FundedV2Error::CheckpointCreate)
 }
 
@@ -142,7 +144,7 @@ pub(super) async fn recover(
 }
 
 // Returns true only when the nonce was observed as used; otherwise the caller waits.
-async fn recover_unused<P: Provider + Clone>(
+async fn recover_unused<P: TestnetProvider>(
     bridge: &CctpV2Bridge<P>,
     destination: &P,
     path: &Path,
@@ -173,22 +175,62 @@ async fn recover_unused<P: Provider + Clone>(
             Ok(false)
         }
         MintAction::ClaimAttempt => {
-            // The plan is not authorization. Only the exclusive claim permits a send.
+            let transmitter = MessageTransmitterV2Contract::new(
+                bridge.message_transmitter_v2_contract()?,
+                destination,
+            );
+            let request = transmitter.receive_message_transaction(
+                Bytes::copy_from_slice(message),
+                attestation.into(),
+                saved.owner,
+            );
+            let signed = match destination.prepare_signed(request).await {
+                Ok(signed) => signed,
+                // Estimation can fail if a relayer consumed the nonce while we were preparing.
+                Err(_) if receipt_observed(bridge, message).await => return Ok(true),
+                Err(error) => return Err(error),
+            };
+            if bridge.is_message_received(message).await? {
+                return Ok(true);
+            }
+            println!(
+                "Prepared mint transaction: {} ({})",
+                signed.hash,
+                tx_url(chain, signed.hash)
+            );
+            // All fallible preparation is done. The exclusive claim guards only broadcast.
             let attempt = journal.begin()?;
-            match bridge
-                .mint_if_needed(message.to_vec(), attestation, saved.owner)
-                .await
-                .map_err(|_| FundedV2Error::MintSubmissionUnknown)?
-            {
-                MintResult::AlreadyRelayed => Ok(true),
-                MintResult::Minted(tx) => {
-                    attempt.record(tx)?;
-                    println!("Mint submitted: {tx} ({})", tx_url(chain, tx));
+            match destination.send_raw_transaction(&signed.bytes).await {
+                Ok(pending) if *pending.tx_hash() == signed.hash => {
+                    let tx_hash = signed.hash;
+                    attempt.record(tx_hash)?;
+                    println!("Mint submitted: {tx_hash} ({})", tx_url(chain, tx_hash));
                     Ok(false)
+                }
+                _ => {
+                    // A failed send or mismatched reply can hide a broadcast. Only a positive nonce read can
+                    // establish receipt; a negative or unavailable read does not allow retry.
+                    if receipt_observed(bridge, message).await {
+                        Ok(true)
+                    } else {
+                        Err(FundedV2Error::MintSubmissionUnknown)
+                    }
                 }
             }
         }
     }
+}
+
+async fn receipt_observed<P: TestnetProvider>(bridge: &CctpV2Bridge<P>, message: &[u8]) -> bool {
+    let receipt_check = tokio::time::timeout(
+        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        bridge.is_message_received(message),
+    )
+    .await;
+    let Ok(nonce_read) = receipt_check else {
+        return false;
+    };
+    nonce_read.unwrap_or(false)
 }
 
 fn receipt_selector(

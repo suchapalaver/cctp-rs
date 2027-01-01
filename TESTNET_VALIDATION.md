@@ -73,19 +73,26 @@ EXECUTE_TRANSFER=false cargo run --locked --example testnet_validation -- verify
 
 The checkpoint contains the source/destination chain IDs, public wallet address,
 and original burn hash, not credentials. `burn-only` reserves it before any
-submission and refuses to overwrite it. It saves the hash before waiting for
-confirmation and does not contact Iris or mint. Both recovery phases read the
+submission and refuses to overwrite it or reuse a path with an existing mint
+journal. It saves the hash before waiting for confirmation and does not
+contact Iris or mint. Both recovery phases read the
 source receipt, require a single `MessageSent` from the V2 transmitter, and
 use its exact receipt-log position. Neither phase approves or burns.
 
-Before attempting a mint, `resume` creates a journal next to the checkpoint
-(`burn.json.mint` for `burn.json`). It records the returned mint hash against
-the burn and canonical nonce. Keep both files at the same paths for retries.
+`resume` prepares and signs the mint locally and rechecks the destination
+nonce before it creates a journal next to the checkpoint (`burn.json.mint`
+for `burn.json`). A preparation or nonce-read failure before that point
+submits nothing and leaves no new journal, so it can be retried. The journal
+is armed immediately before broadcast and records the returned mint hash
+against the burn and canonical nonce only if it matches the signed transaction.
+Keep both files at the same paths for retries.
 If the exact nonce is already used, recovery reports `AlreadyRelayed` and
 `PASSED`. Otherwise `resume` checks the recorded transaction and does not
 resubmit while it is pending, missing from the RPC, or reverted. An incomplete
 journal means submission may have happened. Keep the journal and inspect the
-wallet's destination transaction history. If the mint settles, run `verify`
+wallet's destination transaction history. If the output shows a prepared
+transaction hash, use it as a lookup hint, not proof of broadcast. If the
+mint settles, run `verify`
 with the original checkpoint. If you cannot establish what happened, stop:
 absence from one RPC is not proof that the mint was never broadcast. Do not
 delete the journal to force a retry. This guard covers attempts made by this

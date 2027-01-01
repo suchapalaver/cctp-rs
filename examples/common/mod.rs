@@ -23,10 +23,14 @@ use std::{
 };
 
 use alloy_chains::NamedChain;
+use alloy_eips::eip2718::Encodable2718;
 use alloy_network::EthereumWallet;
 use alloy_primitives::{Address, TxHash, U256};
-use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
-use alloy_rpc_types::TransactionReceipt;
+use alloy_provider::{
+    fillers::{FillProvider, TxFiller},
+    PendingTransactionBuilder, Provider, ProviderBuilder,
+};
+use alloy_rpc_types::{TransactionReceipt, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
 use cctp_rs::{
     AttestationBytes, CctpError, CctpV2, CctpV2Bridge, Erc20Contract, FinalityThreshold,
@@ -264,7 +268,7 @@ async fn connect_route(
     route: &FundedV2Route,
     owner: Address,
     wallet: EthereumWallet,
-) -> Result<[impl Provider + Clone; 2], FundedV2Error> {
+) -> Result<[impl TestnetProvider; 2], FundedV2Error> {
     println!("Sender and recipient: {owner}");
     println!("Source RPC: {}", redacted_rpc_url(&route.source_rpc_url));
     println!(
@@ -284,7 +288,39 @@ async fn connect_route(
     Ok([source, destination])
 }
 
-fn provider(chain: NamedChain, url: &Url, wallet: EthereumWallet) -> impl Provider + Clone {
+struct PreparedTransaction {
+    bytes: Vec<u8>,
+    hash: TxHash,
+}
+
+trait TestnetProvider: Provider + Clone {
+    async fn prepare_signed(
+        &self,
+        request: TransactionRequest,
+    ) -> Result<PreparedTransaction, FundedV2Error>;
+}
+
+impl<F: TxFiller, P: Provider + Clone> TestnetProvider for FillProvider<F, P> {
+    async fn prepare_signed(
+        &self,
+        request: TransactionRequest,
+    ) -> Result<PreparedTransaction, FundedV2Error> {
+        // Run Alloy's normal gas, nonce, chain ID, and wallet fillers without sending.
+        let tx = self
+            .fill(request)
+            .await
+            .map_err(|_| FundedV2Error::MintPreparationFailed)?;
+        let signed = tx
+            .as_envelope()
+            .ok_or(FundedV2Error::MintPreparationFailed)?;
+        Ok(PreparedTransaction {
+            bytes: signed.encoded_2718(),
+            hash: *signed.tx_hash(),
+        })
+    }
+}
+
+fn provider(chain: NamedChain, url: &Url, wallet: EthereumWallet) -> impl TestnetProvider {
     // Pin the signing domain even if an endpoint changes after preflight.
     ProviderBuilder::new()
         .disable_recommended_fillers()
