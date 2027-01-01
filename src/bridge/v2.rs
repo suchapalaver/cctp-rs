@@ -55,7 +55,11 @@ const FORWARDING_SERVICE_QUERY_PARAMETER: &str = "forward";
 
 /// CCTP v2 bridge implementation
 ///
-/// This struct provides the core functionality for bridging modeled CCTP assets
+/// **Use USDC for approvals and burns.** The SDK does not implement
+/// [Circle's EURC transfer service](https://developers.circle.com/cctp/expanded-assets).
+/// Its spender and entry contract differ from the USDC messenger.
+///
+/// This struct provides the core functionality for bridging USDC
 /// across chains using Circle's Cross-Chain Transfer Protocol v2 with support
 /// for source chains where Circle offers Fast Transfer, programmable hooks,
 /// and expanded network coverage.
@@ -298,12 +302,10 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         Ok(())
     }
 
-    /// Validates that the configured route supports the selected transfer asset.
+    /// Checks the SDK's route metadata for the selected asset and mode.
     ///
-    /// This is the asset-safe boundary for bridge workflows. The lower-level
-    /// raw token-address helpers remain available for advanced contract use, but
-    /// callers that want SDK validation should use this method or one of the
-    /// `*_asset` helpers.
+    /// An EURC lookup can succeed even though this bridge does not implement
+    /// the separate service required to transfer EURC.
     pub fn validate_asset_route(&self, asset: CctpTransferAsset) -> Result<()> {
         self.validated_asset_route(asset).map(|_| ())
     }
@@ -335,17 +337,15 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
 
     /// Constructs the Iris API v2 URL for live route fee lookup for an asset.
     ///
-    /// Circle's public fee API is currently published for USDC:
-    /// `/v2/burn/USDC/fees/{sourceDomainId}/{destDomainId}`. The path is
-    /// assembled from the asset model so a future Circle-published EURC fee
-    /// segment can be enabled without another hard-coded endpoint.
+    /// This builds the USDC burn fee URL. Circle's non-USDC service uses
+    /// a separate quote API and requires a token ID.
     ///
     /// # Errors
     ///
     /// Returns `CctpError::UnsupportedChain` when either configured chain has no
     /// CCTP v2 domain, `CctpError::UnsupportedAssetRoute` when the route is not
     /// supported for `asset`, `CctpError::TransferFeeEndpointUnavailable` when
-    /// Circle has not published an Iris fee endpoint for `asset`, or
+    /// the SDK has no compatible burn fee endpoint for `asset`, or
     /// `CctpError::InvalidUrl` if URL construction fails.
     pub fn create_transfer_fees_url_for_asset(&self, asset: CctpTransferAsset) -> Result<Url> {
         let (source_domain, destination_domain) = self.transfer_fee_domain_ids()?;
@@ -427,10 +427,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
 
     /// Fetches all live transfer fee entries for this route and asset.
     ///
-    /// At present Circle publishes this Iris API for USDC only. For assets such
-    /// as EURC, this returns
-    /// [`CctpError::TransferFeeEndpointUnavailable`] until Circle publishes an
-    /// asset-specific fee endpoint.
+    /// The USDC burn fee API cannot quote EURC. A modeled EURC route returns
+    /// [`CctpError::TransferFeeEndpointUnavailable`].
     pub async fn get_transfer_fees_for_asset(
         &self,
         asset: CctpTransferAsset,
@@ -652,8 +650,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// Returns [`CctpError::FastTransferUnsupported`] when the source chain is
     /// Fast Transfer N/A,
-    /// [`CctpError::TransferFeeEndpointUnavailable`] when Circle has not
-    /// published a fee endpoint for `asset`, and
+    /// [`CctpError::TransferFeeEndpointUnavailable`] when this SDK has
+    /// no compatible fee endpoint for `asset`, and
     /// [`CctpError::TransferFeeUnavailable`] when Iris returns no Fast Transfer
     /// fee for the configured route.
     pub async fn calculate_fast_transfer_max_fee_for_asset(
@@ -962,8 +960,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// Initiates a CCTP burn on the source chain using an explicit token address.
     ///
     /// This creates and sends the `depositForBurn` transaction and emits a
-    /// `MessageSent` event. Prefer [`Self::burn_asset`] for modeled assets such
-    /// as USDC or EURC so the SDK validates route support and resolves the
+    /// `MessageSent` event. Prefer [`Self::burn_asset`] for USDC
+    /// so the SDK validates route support and resolves the
     /// source token address before submitting RPC.
     /// Raw callers selecting a forwarding mode are responsible for passing
     /// USDC; [`Self::burn_asset`] enforces that asset boundary.
@@ -1116,10 +1114,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
 
     /// Initiates a burn for a modeled CCTP transfer asset.
     ///
-    /// This is the asset-safe alternative to [`Self::burn`]. It validates that
-    /// the bridge route supports `asset`, resolves the source-chain token
-    /// address from the SDK's Circle-sourced token registry, then submits the
-    /// same on-chain burn transaction as the raw token-address method.
+    /// Use this method for USDC. EURC requires a different entry contract.
     ///
     /// # Errors
     ///
@@ -1552,6 +1547,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// This validates the configured bridge route for `asset` and resolves the
     /// source-chain token address before querying allowance for the
     /// `TokenMessengerV2` spender.
+    ///
+    /// Use only for USDC. EURC requires a different spender and service.
     pub async fn get_asset_allowance(
         &self,
         asset: CctpTransferAsset,
@@ -1637,6 +1634,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// This validates the configured bridge route for `asset` and resolves the
     /// source-chain token address before submitting the ERC-20 approval.
+    ///
+    /// Use only for USDC. EURC requires a different spender and service.
     pub async fn approve_asset(
         &self,
         asset: CctpTransferAsset,
@@ -1721,6 +1720,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// This validates the configured bridge route for `asset` and resolves the
     /// source-chain token address before checking allowance.
+    ///
+    /// Use only for USDC. EURC requires a different spender and service.
     pub async fn ensure_asset_approval(
         &self,
         asset: CctpTransferAsset,
@@ -1739,7 +1740,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// 3. Polls Circle's Iris API for attestation
     /// 4. Mints on the destination chain
     ///
-    /// Prefer [`Self::transfer_asset`] for modeled assets such as USDC or EURC.
+    /// Prefer [`Self::transfer_asset`] for USDC. Do not use this method for EURC.
     ///
     /// # Arguments
     ///
@@ -1842,6 +1843,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// This validates the configured route for `asset`, resolves the source
     /// token address, then runs the same burn, attestation, and mint flow as
     /// [`Self::transfer`].
+    ///
+    /// Use only for USDC. EURC requires a different spender and service.
     pub async fn transfer_asset(
         &self,
         asset: CctpTransferAsset,

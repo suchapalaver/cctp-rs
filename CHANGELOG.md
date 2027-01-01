@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- Withdraw the EURC approval and burn example. EURC requires Circle's
+  separate non-USDC service. Do not use the USDC messenger for EURC
+  ([#219](https://github.com/suchapalaver/cctp-rs/issues/219)).
+
 ### Changed
 
 - [Circle retired V1 EVM burns](https://developers.circle.com/cctp/migration-from-v1-to-v2).

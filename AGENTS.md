@@ -13,8 +13,7 @@ layers that have different coverage:
   `NamedChain::supports_cctp_v2()`. USDC covers 21 v2-capable mainnet chain families
   and 21 testnet networks (7 v1 families plus 14 v2-only families: Linea,
   Sonic, Sei, HyperEVM, World Chain, Monad, XDC, Ink, Plume, Arc, Injective,
-  Pharos, Cronos, and Plasma), plus EURC on Circle's initial Ethereum <-> Base
-  routes.
+  Pharos, Cronos, and Plasma). EURC support is limited to address metadata.
 - **Protocol parser** (`DomainId`, `ParsedV2Message`,
   `ParsedV2MessageSummary`) — recognizes all 31 domain IDs in Circle's
   current CCTP domain table, including non-EVM domains (Solana, Sui,
@@ -37,8 +36,7 @@ behavior.
 | Task | Reach for | Notes |
 |---|---|---|
 | Bridge USDC on a modern chain | `CctpV2Bridge` | The default. Permissionless mint — see relayer-race note below. |
-| Bridge EURC on Ethereum <-> Base | `CctpV2Bridge::burn_asset` / `transfer_asset` with `CctpTransferAsset::Eurc` | Standard mode is modeled now; Circle's public Iris fee endpoint remains USDC-only. |
-| Inspect an existing V1 burn | `Cctp` | Extract the V1 message and query its attestation by message hash. |
+| Inspect EURC metadata | `CctpTransferAsset::Eurc` | Never use the USDC messenger to approve or transfer EURC. See [#219](https://github.com/suchapalaver/cctp-rs/issues/219). |
 | Submit a burn and let any relayer complete it | `CctpV2Bridge::wait_for_receive` | Cheapest happy path. |
 | Submit a burn and try to self-relay | `CctpV2Bridge::mint_if_needed` | Returns `MintResult::AlreadyRelayed` if a relayer beat you. **Do not use raw `mint`** unless you've checked. |
 | Check if a transfer already completed | `CctpV2Bridge::is_message_received` | Returns `bool`. |
@@ -74,15 +72,10 @@ behavior.
 - **Mainnet vs testnet hit different Iris hosts** (`iris-api.circle.com` vs
   `iris-api-sandbox.circle.com`). Selection is automatic from the chain — but
   if you stub the API in tests, stub both.
-- **Asset-aware helpers are the validated path.** `burn`, `approve`,
-  `ensure_approval`, and `transfer` are raw token-address contract wrappers for
-  advanced flows. Prefer `burn_asset`, `approve_asset`,
-  `ensure_asset_approval`, and `transfer_asset` when moving modeled CCTP assets
-  so unsupported asset/chain pairs fail before RPC.
-- **Non-USDC fee endpoints are not published yet.** Circle documents
-  `/v2/burn/USDC/fees` and `/v2/fastBurn/USDC/allowance`; EURC fee helpers must
-  return `TransferFeeEndpointUnavailable` until Circle publishes an EURC Iris
-  fee endpoint.
+- **Use asset-aware helpers for USDC.** Raw token-address wrappers cannot
+  validate the token's approval target or entry contract. EURC requires a
+  per-token manager and a separate quote and service. See the
+  [EURC execution limits](README.md#eurc-execution-limits).
 - **Fast Transfer allowance is global.** `get_fast_transfer_allowance()` checks
   Circle's USDC allowance pool for the selected Iris environment, not a
   source/destination route. Compare it with the planned burn amount before using
