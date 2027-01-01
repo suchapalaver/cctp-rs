@@ -643,16 +643,24 @@ async fn legacy_mint_nonce_conflict_prevents_saving_receipt_evidence() {
 }
 
 #[cfg(unix)]
+#[rstest::rstest]
+#[case::open_error(false)]
+#[case::read_error(true)]
 #[tokio::test]
-async fn unreadable_mint_journal_blocks_resume_but_not_verification() {
+async fn unreadable_mint_journal_blocks_resume_but_not_verification(#[case] directory: bool) {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
     fixture.run("record-evidence", Outcome::Success).await;
     let files = saved_files(fixture.home.path());
     let journal = fixture.home.path().join("burn.json.mint");
     let target = Path::new("burn.json.mint");
-    // A self-referential symlink forces a real open error even as root.
-    std::os::unix::fs::symlink(target, &journal).unwrap();
+    if directory {
+        // On Unix the directory opens for reading, but reading its bytes fails.
+        fs::create_dir(&journal).unwrap();
+    } else {
+        // A self-referential symlink forces a real open error even as root.
+        std::os::unix::fs::symlink(target, &journal).unwrap();
+    }
     fixture.nonce_used.store(true, Ordering::Relaxed);
 
     fixture
@@ -663,7 +671,11 @@ async fn unreadable_mint_journal_blocks_resume_but_not_verification() {
     fixture.make_origin_unavailable().await;
     fixture.verify(true).await;
     fixture.assert_sends(1, 0).await;
-    assert_eq!(fs::read_link(&journal).unwrap(), target);
+    if directory {
+        assert!(fs::read_dir(&journal).unwrap().next().is_none());
+    } else {
+        assert_eq!(fs::read_link(&journal).unwrap(), target);
+    }
     for (path, original) in files {
         assert_eq!(fs::read(fixture.home.path().join(path)).unwrap(), original);
     }

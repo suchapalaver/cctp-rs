@@ -67,7 +67,7 @@ impl BurnCheckpoint {
     ) -> Result<B256, FundedV2Error> {
         let path = evidence_path(checkpoint);
         let nonce = validated_nonce(route, canonical)?;
-        // Reject a conflicting recorded mint, or an open error that prevents checking for one.
+        // Reject a conflicting recorded mint, or an I/O error that prevents checking for one.
         MintJournal::for_checkpoint(checkpoint, self.burn, nonce).check_evidence_identity()?;
         match self.load_saved_nonce(checkpoint, route) {
             Ok(saved) => return sync_matching_nonce(&path, saved, nonce),

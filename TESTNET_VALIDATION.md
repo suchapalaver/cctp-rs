@@ -101,8 +101,8 @@ EXECUTE_TRANSFER=false cargo run --locked --example testnet_validation -- record
 If the evidence is corrupt, or the newly attested nonce conflicts with saved
 evidence or a recorded mint, stop and check the original transaction and route
 first. Neither command overwrites a conflicting record. If the mint journal
-cannot be opened (other than when it is absent), `resume` and `record-evidence`
-stop before any destination nonce check or mint. `verify` does not read the
+produces an I/O error on open or read (other than a missing file on open),
+`resume` and `record-evidence` stop before any destination nonce check or mint. `verify` does not read the
 journal and can still report receipt when the saved evidence is valid. To
 recover from a damaged evidence file, archive only that file and rerun
 `record-evidence` after verifying the burn. Never remove the mint journal to

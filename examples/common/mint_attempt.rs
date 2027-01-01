@@ -76,11 +76,10 @@ impl MintJournal {
     }
 
     pub(super) fn check_evidence_identity(&self) -> Result<(), FundedV2Error> {
-        if self
-            .open()?
-            .and_then(SubmittedMint::read)
-            .is_some_and(|record| !self.matches(&record))
-        {
+        let Some(file) = self.open()? else {
+            return Ok(());
+        };
+        if SubmittedMint::read(file)?.is_some_and(|record| !self.matches(&record)) {
             return Err(FundedV2Error::ReceiptEvidenceMismatch);
         }
         Ok(())
@@ -91,7 +90,7 @@ impl MintJournal {
             return Ok(JournalState::Absent);
         };
         // An empty or incomplete marker is evidence of an attempt, not permission to resend.
-        Ok(match SubmittedMint::read(file) {
+        Ok(match SubmittedMint::read(file)? {
             Some(record) if self.matches(&record) => JournalState::Recorded(record.mint),
             _ => JournalState::Unknown,
         })
@@ -118,9 +117,12 @@ impl MintJournal {
 }
 
 impl SubmittedMint {
-    fn read(file: File) -> Option<Self> {
-        let record: Self = serde_json::from_reader(io::BufReader::new(file)).ok()?;
-        (!record.nonce.is_zero() && !record.mint.is_zero()).then_some(record)
+    fn read(file: File) -> Result<Option<Self>, FundedV2Error> {
+        match serde_json::from_reader::<_, Self>(io::BufReader::new(file)) {
+            Ok(record) => Ok((!record.nonce.is_zero() && !record.mint.is_zero()).then_some(record)),
+            Err(error) if error.is_io() => Err(FundedV2Error::MintJournalUnavailable),
+            Err(_) => Ok(None),
+        }
     }
 }
 
