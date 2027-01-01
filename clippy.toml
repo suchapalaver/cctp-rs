@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# Prefer typed outcomes and structured wire fields to matching fragments of prose.
+# Deliberate parsing and text contracts may opt in at the narrowest scope.
+disallowed-methods = [
+    { path = "str::contains", reason = "assert structured behavior, not a fragment of rendered text" },
+    { path = "str::starts_with", reason = "compare structured fields or document the intentional text contract" },
+    { path = "str::ends_with", reason = "compare structured fields or document the intentional text contract" },
+]

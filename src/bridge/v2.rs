@@ -1892,17 +1892,18 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// # use cctp_rs::CctpV2Bridge;
+    /// ```rust,no_run
+    /// # use cctp_rs::{CctpV2 as _, CctpV2Bridge};
     /// # use alloy_primitives::TxHash;
     /// # fn example<P>(bridge: &CctpV2Bridge<P>)
     /// # where P: alloy_provider::Provider<alloy_network::Ethereum> + Clone
     /// # {
-    /// let tx_hash: TxHash = "0x123...".parse().unwrap();
+    /// let tx_hash = TxHash::repeat_byte(0x12);
     /// let url = bridge.create_url(tx_hash).unwrap();
     /// // URL format: https://iris-api.circle.com/v2/messages/0?transactionHash=0x123...
-    /// assert!(url.as_str().contains("/v2/messages/"));
-    /// assert!(url.as_str().contains("transactionHash="));
+    /// let domain = bridge.source_chain().cctp_v2_domain_id().unwrap().as_u32();
+    /// assert_eq!(url.path(), format!("/v2/messages/{domain}"));
+    /// assert_eq!(url.query(), Some(format!("transactionHash={tx_hash}").as_str()));
     /// # }
     /// ```
     ///
@@ -2592,10 +2593,12 @@ mod tests {
             .build();
 
         let test_tx_hash: TxHash = FixedBytes::from([0xab; 32]);
+        let query = format!("transactionHash={test_tx_hash}");
         let mainnet_url = mainnet_bridge.create_url(test_tx_hash).unwrap();
-        assert!(mainnet_url.as_str().contains("iris-api.circle.com"));
-        assert!(mainnet_url.as_str().contains("/v2/messages/"));
-        assert!(mainnet_url.as_str().contains("transactionHash="));
+        assert_eq!(mainnet_url.scheme(), "https");
+        assert_eq!(mainnet_url.host_str(), Some("iris-api.circle.com"));
+        assert_eq!(mainnet_url.path(), "/v2/messages/0");
+        assert_eq!(mainnet_url.query(), Some(query.as_str()));
 
         // Testnet should use sandbox API
         let testnet_bridge = CctpV2::builder()
@@ -2607,9 +2610,10 @@ mod tests {
             .build();
 
         let testnet_url = testnet_bridge.create_url(test_tx_hash).unwrap();
-        assert!(testnet_url.as_str().contains("iris-api-sandbox.circle.com"));
-        assert!(testnet_url.as_str().contains("/v2/messages/"));
-        assert!(testnet_url.as_str().contains("transactionHash="));
+        assert_eq!(testnet_url.scheme(), "https");
+        assert_eq!(testnet_url.host_str(), Some("iris-api-sandbox.circle.com"));
+        assert_eq!(testnet_url.path(), "/v2/messages/0");
+        assert_eq!(testnet_url.query(), Some(query.as_str()));
     }
 
     #[test]

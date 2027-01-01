@@ -410,14 +410,15 @@ mod tests {
 
     #[test]
     fn test_deserialization_rejects_zero_fields() {
-        let zero_attempts =
-            serde_json::from_str::<PollingConfig>(r#"{"max_attempts":0,"poll_interval_secs":30}"#)
-                .unwrap_err();
-        assert!(zero_attempts.to_string().contains("max_attempts"));
-
-        let zero_interval =
-            serde_json::from_str::<PollingConfig>(r#"{"max_attempts":20,"poll_interval_secs":0}"#)
-                .unwrap_err();
-        assert!(zero_interval.to_string().contains("poll_interval_secs"));
+        for json in [
+            r#"{"max_attempts":0,"poll_interval_secs":30}"#,
+            r#"{"max_attempts":20,"poll_interval_secs":0}"#,
+        ] {
+            let error = serde_json::from_str::<PollingConfig>(json).unwrap_err();
+            assert!(
+                error.is_data(),
+                "expected a validation error for {json}: {error}"
+            );
+        }
     }
 }

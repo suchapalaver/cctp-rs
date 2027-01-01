@@ -389,6 +389,10 @@ impl CctpError {
     }
 
     /// Checks if a message string matches known "already relayed" patterns.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Some RPCs supply only unstructured revert text; this is a hint, not receipt evidence"
+    )]
     fn message_matches_already_relayed(message: &str) -> bool {
         let lower = message.to_lowercase();
         ALREADY_RELAYED_PATTERNS

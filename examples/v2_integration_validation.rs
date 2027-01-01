@@ -12,7 +12,7 @@
 //! Expected output: All checks pass in <1 second with green checkmarks.
 
 use alloy_chains::NamedChain;
-use alloy_primitives::{Address, Bytes, U256};
+use alloy_primitives::{Address, Bytes, TxHash, U256};
 use alloy_provider::ProviderBuilder;
 use cctp_rs::{CctpError, CctpV2, CctpV2Bridge, DomainId, FastTransferFee, TransferMode};
 
@@ -390,32 +390,21 @@ fn validate_api_endpoints() -> Result<(), Box<dyn std::error::Error>> {
         .build();
 
     let mainnet_api = mainnet_bridge.api_url();
-    assert!(
-        mainnet_api
-            .as_str()
-            .starts_with("https://iris-api.circle.com"),
-        "Mainnet should use production API"
-    );
+    assert_eq!(mainnet_api.scheme(), "https");
+    assert_eq!(mainnet_api.host_str(), Some("iris-api.circle.com"));
     println!(
         "   ✓ Base URL: {}",
         mainnet_api.as_str().trim_end_matches('/')
     );
 
     // Test URL construction with transaction hash
-    let test_hash = [0xab; 32];
-    let url = mainnet_bridge.create_url(test_hash.into())?;
-
-    assert!(
-        url.as_str().contains("/v2/messages/"),
-        "Should use v2 messages path"
-    );
-    assert!(
-        url.as_str().contains("transactionHash=0xabab"),
-        "Should include transaction hash query param with 0x prefix"
-    );
-    assert!(url
-        .as_str()
-        .starts_with("https://iris-api.circle.com/v2/messages/"));
+    let test_hash = TxHash::repeat_byte(0xab);
+    let query = format!("transactionHash={test_hash}");
+    let url = mainnet_bridge.create_url(test_hash)?;
+    assert_eq!(url.scheme(), "https");
+    assert_eq!(url.host_str(), Some("iris-api.circle.com"));
+    assert_eq!(url.path(), "/v2/messages/0");
+    assert_eq!(url.query(), Some(query.as_str()));
 
     println!("   ✓ Full URL format: {url}");
     println!("   ✓ Path: /v2/messages/{{domain}}?transactionHash=…");
@@ -432,28 +421,18 @@ fn validate_api_endpoints() -> Result<(), Box<dyn std::error::Error>> {
         .build();
 
     let testnet_api = testnet_bridge.api_url();
-    assert!(
-        testnet_api
-            .as_str()
-            .starts_with("https://iris-api-sandbox.circle.com"),
-        "Testnet should use sandbox API"
-    );
+    assert_eq!(testnet_api.scheme(), "https");
+    assert_eq!(testnet_api.host_str(), Some("iris-api-sandbox.circle.com"));
     println!(
         "   ✓ Base URL: {}",
         testnet_api.as_str().trim_end_matches('/')
     );
 
-    let testnet_url = testnet_bridge.create_url(test_hash.into())?;
-    assert!(
-        testnet_url
-            .as_str()
-            .starts_with("https://iris-api-sandbox.circle.com/v2/messages/"),
-        "Testnet should use sandbox v2 messages path"
-    );
-    assert!(
-        testnet_url.as_str().contains("transactionHash=0xabab"),
-        "Should include transaction hash query param with 0x prefix"
-    );
+    let testnet_url = testnet_bridge.create_url(test_hash)?;
+    assert_eq!(testnet_url.scheme(), "https");
+    assert_eq!(testnet_url.host_str(), Some("iris-api-sandbox.circle.com"));
+    assert_eq!(testnet_url.path(), "/v2/messages/0");
+    assert_eq!(testnet_url.query(), Some(query.as_str()));
     println!("   ✓ Uses sandbox environment");
     println!("   ✓ Full URL format: {testnet_url}\n");
 
@@ -582,12 +561,12 @@ fn validate_cross_chain_compatibility() -> Result<(), Box<dyn std::error::Error>
         println!("   ✓ Contract addresses resolved");
 
         // Verify API URL is correct for source chain's network
-        let api_url = bridge.api_url();
-        if source.is_testnet() {
-            assert!(api_url.as_str().contains("sandbox"));
+        let expected_host = if source.is_testnet() {
+            "iris-api-sandbox.circle.com"
         } else {
-            assert!(!api_url.as_str().contains("sandbox"));
-        }
+            "iris-api.circle.com"
+        };
+        assert_eq!(bridge.api_url().host_str(), Some(expected_host));
         println!("   ✓ API environment matches network\n");
     }
 

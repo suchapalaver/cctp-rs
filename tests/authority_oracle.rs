@@ -316,8 +316,15 @@ fn assert_snapshot_provenance(authority: &AuthoritySnapshot) {
                 assert!(
                     entry
                         .url
-                        .as_ref()
-                        .is_some_and(|url| url.starts_with("https://developers.circle.com/")),
+                        .as_deref()
+                        .and_then(|url| url::Url::parse(url).ok())
+                        .is_some_and(|url| {
+                            url.scheme() == "https"
+                                && url.host_str() == Some("developers.circle.com")
+                                && url.username().is_empty()
+                                && url.password().is_none()
+                                && url.port().is_none()
+                        }),
                     "{source} needs an official Circle URL"
                 );
                 assert_eq!(

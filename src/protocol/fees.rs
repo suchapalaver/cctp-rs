@@ -632,7 +632,7 @@ fn parse_fee_hundredths(input: &str) -> Result<FeeBps, String> {
     if input.is_empty() {
         return Err("fee cannot be empty".to_string());
     }
-    if input.starts_with('-') {
+    if input.as_bytes().first() == Some(&b'-') {
         return Err("fee cannot be negative".to_string());
     }
 
@@ -691,7 +691,7 @@ fn parse_atomic_units_raw(input: &str) -> Result<U256, String> {
 
 fn parse_raw_decimal_text<'a>(input: &'a str, subject: &str) -> Result<Cow<'a, str>, String> {
     let trimmed = input.trim();
-    if trimmed.starts_with('"') {
+    if trimmed.as_bytes().first() == Some(&b'"') {
         serde_json::from_str::<String>(trimmed)
             .map(Cow::Owned)
             .map_err(|error| format!("{subject} string is not valid JSON: {error}"))
@@ -705,7 +705,7 @@ fn parse_usdc_atomic_decimal(input: &str) -> Result<U256, String> {
     if input.is_empty() {
         return Err("allowance cannot be empty".to_string());
     }
-    if input.starts_with('-') || input.starts_with('+') {
+    if matches!(input.as_bytes().first(), Some(b'-' | b'+')) {
         return Err("allowance must be unsigned".to_string());
     }
 
@@ -764,12 +764,8 @@ fn format_usdc_atomic(allowance: U256) -> String {
         return whole.to_string();
     }
 
-    let mut fraction_text = format!("{fraction:06}");
-    while fraction_text.ends_with('0') {
-        fraction_text.pop();
-    }
-
-    format!("{whole}.{fraction_text}")
+    let fraction_text = format!("{fraction:06}");
+    format!("{whole}.{}", fraction_text.trim_end_matches('0'))
 }
 
 #[cfg(test)]
