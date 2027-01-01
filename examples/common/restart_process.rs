@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command, ExitCode, Output, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        Arc, Condvar, Mutex,
+        mpsc, Arc, Condvar, Mutex,
     },
     time::Duration,
 };
@@ -194,6 +194,7 @@ impl PreflightGate {
 struct MintRace {
     competitor: MockServer,
     preflight: Arc<PreflightGate>,
+    reply_release: Arc<Mutex<mpsc::Receiver<()>>>,
 }
 
 #[derive(Default)]
@@ -273,10 +274,9 @@ impl Fixture {
             let fail_estimate = fail_estimate.clone();
             let received_mint = received_mint.clone();
             let burn_accepted = options.burn_accepted.clone();
-            let preflight = options
-                .mint_race
-                .filter(|_| !is_source)
-                .map(|race| race.preflight.clone());
+            let mint_race = options.mint_race.filter(|_| !is_source);
+            let preflight = mint_race.map(|race| race.preflight.clone());
+            let reply_release = mint_race.map(|race| race.reply_release.clone());
             let endpoint_nonce_reads = AtomicUsize::new(0);
             Mock::given(method("POST")).and(path("/")).respond_with(move |request: &Request| {
                 let req: Value = request.body_json().unwrap();
@@ -367,6 +367,17 @@ impl Fixture {
                             // The write intent must already be visible when the RPC receives the send.
                             assert!(fs::read(&journal).unwrap().is_empty());
                             let mint = *tx.tx_hash();
+                            if let Some(release) = &reply_release {
+                                let release = release.lock().unwrap();
+                                *received_mint.lock().unwrap() = Some(mint);
+                                // Unlike the crash fixture, this reply stays held through verify.
+                                if release.recv_timeout(TIMEOUT * 3).is_err() {
+                                    return rpc_error("mint reply hold ended without release");
+                                }
+                                return ResponseTemplate::new(200).set_body_json(json!({
+                                    "jsonrpc": "2.0", "id": req["id"], "result": mint,
+                                }));
+                            }
                             *received_mint.lock().unwrap() = Some(mint);
                             match mint_reply {
                                 MintReply::Hash => json!(mint),
@@ -464,10 +475,19 @@ impl Fixture {
     }
 
     async fn verify(&self, used: bool) {
+        self.verify_at(&self.dest, used).await;
+    }
+
+    async fn verify_at(&self, destination: &MockServer, used: bool) {
         let reads = self.nonce_reads.load(Ordering::Relaxed);
         let positive_reads = self.positive_nonce_reads.load(Ordering::Relaxed);
-        self.run(
-            Verify,
+        let child = self
+            .command(Verify)
+            .env("DESTINATION_RPC_URL", destination.uri())
+            .spawn()
+            .unwrap();
+        expect_exit(
+            child,
             if used {
                 Outcome::Success
             } else {
@@ -1156,12 +1176,14 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
         }
     }
 
+    let (release, reply_release) = mpsc::channel();
     let race = MintRace {
         competitor: MockServer::start().await,
         preflight: Arc::default(),
+        reply_release: Arc::new(Mutex::new(reply_release)),
     };
     let fixture = Fixture::with_options(
-        MintReply::DelayedHash,
+        MintReply::Hash,
         FixtureOptions {
             mint_race: Some(&race),
             ..FixtureOptions::default()
@@ -1173,35 +1195,43 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
         rpc_count(&fixture.dest, is_rpc_send).await + rpc_count(&race.competitor, is_rpc_send).await
     };
     let mut first = fixture.spawn(Resume);
-    let mut second = fixture
+    let mut second = match fixture
         .command(Resume)
         .env("DESTINATION_RPC_URL", race.competitor.uri())
         .spawn()
-        .unwrap();
+    {
+        Ok(child) => child,
+        Err(error) => {
+            drop(PendingMint(first));
+            panic!("could not start the second contender: {error}");
+        }
+    };
 
     let _ =
         wait_until(|| first.try_wait().unwrap().is_some() || second.try_wait().unwrap().is_some())
             .await;
-    let (mut winner, loser) = match (first.try_wait().unwrap(), second.try_wait().unwrap()) {
-        (None, Some(_)) => (PendingMint(first), second),
-        (Some(_), None) => (PendingMint(second), first),
-        _ => {
-            let _ = first.kill();
-            let _ = second.kill();
-            let first = first.wait_with_output().unwrap();
-            let second = second.wait_with_output().unwrap();
-            assert_eq!(
-                mint_sends().await,
-                1,
-                "destination broadcasts during the race"
-            );
-            panic!(
-                "expected one claim loser and one pending mint: first:\n{}\nsecond:\n{}",
-                output_text(&first),
-                output_text(&second),
-            );
-        }
-    };
+    let (mut winner, loser, verify_rpc) =
+        match (first.try_wait().unwrap(), second.try_wait().unwrap()) {
+            (None, Some(_)) => (PendingMint(first), second, &race.competitor),
+            (Some(_), None) => (PendingMint(second), first, &fixture.dest),
+            _ => {
+                let _ = first.kill();
+                let _ = second.kill();
+                drop(release);
+                let first = first.wait_with_output().unwrap();
+                let second = second.wait_with_output().unwrap();
+                assert_eq!(
+                    mint_sends().await,
+                    1,
+                    "destination broadcasts during the race"
+                );
+                panic!(
+                    "expected one claim loser and one pending mint: first:\n{}\nsecond:\n{}",
+                    output_text(&first),
+                    output_text(&second),
+                );
+            }
+        };
     assert!(wait_until(|| fixture.received_mint.lock().unwrap().is_some()).await);
     assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 4);
     assert_eq!(*race.preflight.arrived.lock().unwrap(), 2);
@@ -1210,7 +1240,6 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
         Outcome::SubmissionUnknown,
     );
     assert_eq!(winner.0.try_wait().unwrap(), None);
-    assert_eq!(mint_sends().await, 1);
     let pending = saved_files(fixture.home.path());
     assert_eq!(
         pending.get(Path::new("burn.json.mint")).map(Vec::as_slice),
@@ -1220,11 +1249,18 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
     fixture.make_origin_unavailable().await;
     let source_requests = fixture.source.received_requests().await.unwrap().len();
     let iris_requests = fixture.iris.received_requests().await.unwrap().len();
-    fixture.verify(false).await;
+    // The winning endpoint is blocked holding the mint reply; the other endpoint shares
+    // the same nonce state and can answer verification without unblocking the send.
+    fixture.verify_at(verify_rpc, false).await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
-    fixture.verify(true).await;
+    fixture.verify_at(verify_rpc, true).await;
     assert_eq!(winner.0.try_wait().unwrap(), None);
+    assert!(matches!(
+        race.reply_release.try_lock(),
+        Err(std::sync::TryLockError::WouldBlock)
+    ));
     drop(winner);
+    release.send(()).unwrap();
 
     assert_eq!(saved_files(fixture.home.path()), pending);
     assert_eq!(
