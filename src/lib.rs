@@ -9,11 +9,14 @@
 //! This library provides a safe, ergonomic interface for bridging Circle assets
 //! across multiple blockchain networks using Circle's CCTP infrastructure.
 //!
+//! **EURC is metadata only.** Do not approve or send EURC through the USDC
+//! messenger. Circle uses a [separate service](https://developers.circle.com/cctp/expanded-assets).
+//!
 //! ## Choosing an API
 //!
 //! | Task                                                | Type                                |
 //! |-----------------------------------------------------|-------------------------------------|
-//! | Bridge USDC or asset-modeled EURC (recommended)     | [`CctpV2Bridge`]                    |
+//! | Bridge USDC                                        | [`CctpV2Bridge`]                    |
 //! | Inspect an existing V1 burn                         | [`Cctp`]                            |
 //! | Self-relay safely against permissionless relayers   | [`CctpV2Bridge::mint_if_needed`]    |
 //! | Wait for any relayer (cheapest happy path)          | [`CctpV2Bridge::wait_for_receive_with_policy`] |

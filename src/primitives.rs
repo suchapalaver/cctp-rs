@@ -140,10 +140,8 @@ impl From<RestrictedDestinationCaller> for FixedBytes<32> {
 
 /// CCTP transfer asset modeled by the SDK.
 ///
-/// `CctpV2Bridge` still exposes raw token-address methods for direct contract
-/// workflows. Use this enum with the asset-aware helpers when applications want
-/// the SDK to validate that the selected token is a Circle-supported CCTP asset
-/// for the route before a burn transaction is submitted.
+/// Use USDC for bridge transactions. Address and route metadata may also
+/// exist for assets that require a separate transfer service.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Hash, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
@@ -151,7 +149,8 @@ pub enum CctpTransferAsset {
     /// Circle USD Coin.
     #[default]
     Usdc,
-    /// Circle Euro Coin / EURC.
+    /// Euro Coin / EURC. Use for metadata only. Transfers require Circle's
+    /// separate [non-USDC service](https://developers.circle.com/cctp/expanded-assets).
     Eurc,
     /// Circle US Yield Coin.
     Usyc,
@@ -216,7 +215,7 @@ impl CctpTransferAsset {
         }
     }
 
-    /// Validates that this asset is supported for the route.
+    /// Checks whether the SDK models this asset on the route for metadata lookup.
     ///
     /// # Errors
     ///
@@ -285,7 +284,7 @@ impl CctpTransferAsset {
         match self {
             Self::Usdc => "USDC fee endpoint is expected to be available",
             Self::Eurc => {
-                "Circle's public Iris fee API is still documented as USDC-only for burn fee lookups"
+                "EURC requires a separate non-USDC quote that this SDK does not implement"
             }
             Self::Usyc => "Circle's public Iris fee API does not publish a USYC burn fee endpoint",
         }
@@ -491,7 +490,10 @@ impl CctpV2Route {
         })
     }
 
-    /// Validates and creates a CCTP v2 route for a specific transfer asset.
+    /// Validates a route against the SDK's asset metadata.
+    ///
+    /// An EURC route permits address lookup only. It does not establish
+    /// executable support through the USDC messenger.
     ///
     /// This keeps route validation and asset support validation at the same API
     /// boundary. For example, `USDC` is available on all bridge-supported v2
@@ -529,7 +531,7 @@ impl CctpV2Route {
         self.destination.cctp_v2_domain_id()
     }
 
-    /// Validates that the route supports the selected transfer asset.
+    /// Checks the route against the asset metadata. See [`Self::for_asset`].
     pub fn validate_asset(self, asset: CctpTransferAsset) -> Result<()> {
         asset.validate_v2_route(self)
     }
@@ -860,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unannounced_eurc_bridge_routes() {
+    fn rejects_unmodeled_eurc_bridge_routes() {
         let err = CctpV2Route::for_asset(
             NamedChain::Mainnet,
             NamedChain::Linea,
