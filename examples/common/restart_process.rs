@@ -68,6 +68,7 @@ enum Outcome {
     EvidenceMissing,
     EvidenceInvalid,
     EvidenceMismatch,
+    EvidenceWriteFailed,
     OtherError,
 }
 
@@ -92,6 +93,7 @@ impl From<&Result<(), FundedV2Error>> for Outcome {
             Err(FundedV2Error::ReceiptEvidenceMissing) => Self::EvidenceMissing,
             Err(FundedV2Error::ReceiptEvidenceInvalid) => Self::EvidenceInvalid,
             Err(FundedV2Error::ReceiptEvidenceMismatch) => Self::EvidenceMismatch,
+            Err(FundedV2Error::ReceiptEvidenceWrite) => Self::EvidenceWriteFailed,
             Err(_) => Self::OtherError,
         }
     }
@@ -817,6 +819,41 @@ async fn restart_tracks_pending_mint_without_resending() {
     fixture.run("resume", Outcome::Success).await;
     fixture.verify(true).await;
     fixture.assert_one_send_per_chain().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_cannot_start_a_mint_if_receipt_publication_fails() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    let initial = saved_files(fixture.home.path());
+    let evidence = fixture.home.path().join("burn.json.receipt");
+    let missing = Path::new("missing-evidence");
+    // Reading follows the link and finds no evidence. Atomic publication must not replace it.
+    std::os::unix::fs::symlink(missing, &evidence).unwrap();
+    let before = fixture.dest.received_requests().await.unwrap().len();
+
+    let output = collect_child(fixture.spawn("resume")).await;
+    let requests = fixture.dest.received_requests().await.unwrap();
+    let methods: Vec<_> = requests[before..]
+        .iter()
+        .map(|request| request.body_json::<Value>().unwrap()["method"].clone())
+        .collect();
+    // The chain-ID preflight is permitted; no nonce read, estimation, or send is.
+    assert_eq!(methods, [json!("eth_chainId")]);
+    assert_eq!(fixture.iris.received_requests().await.unwrap().len(), 1);
+    fixture.assert_sends(1, 0).await;
+    assert_eq!(fs::read_link(&evidence).unwrap(), missing);
+    fs::remove_file(&evidence).unwrap();
+    assert_eq!(saved_files(fixture.home.path()), initial);
+    assert_outcome(&output, Outcome::EvidenceWriteFailed);
+
+    // With the obstacle removed, a fresh process can resume the same burn normally.
+    fixture.interrupt_after_hash_saved().await;
+    fixture.assert_one_send_per_chain().await;
+    fixture.make_origin_unavailable().await;
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+    fixture.verify(true).await;
 }
 
 #[rstest::rstest]

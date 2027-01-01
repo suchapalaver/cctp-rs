@@ -98,7 +98,13 @@ impl BurnCheckpoint {
         let saved = match temporary.persist_noclobber(&path) {
             Ok(_) => nonce,
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                self.load_saved_nonce(checkpoint, route)?
+                match self.load_saved_nonce(checkpoint, route) {
+                    // A dangling link or disappearing entry blocked publication; there is no winner to reuse.
+                    Err(FundedV2Error::ReceiptEvidenceMissing) => {
+                        return Err(FundedV2Error::ReceiptEvidenceWrite);
+                    }
+                    result => result?,
+                }
             }
             Err(_) => return Err(FundedV2Error::ReceiptEvidenceWrite),
         };
