@@ -6,6 +6,8 @@ labels: 'bug'
 assignees: ''
 ---
 
+<!-- Send sensitive reports privately at https://github.com/suchapalaver/cctp-rs/security/advisories/new -->
+
 ## Bug Description
 
 A clear and concise description of what the bug is.

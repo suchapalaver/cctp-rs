@@ -8,7 +8,7 @@
 
 Rust SDK for Circle's Cross-Chain Transfer Protocol (CCTP). Bridge USDC across supported EVM networks and inspect CCTP messages.
 
-> **EURC warning.** Do not use this SDK to approve, burn or transfer EURC. Its USDC messenger is the wrong spender for Circle’s [non-USDC transfer service](https://developers.circle.com/cctp/expanded-assets). See [EURC execution limits](#eurc-execution-limits).
+> **EURC warning.** Do not use this SDK to approve, burn or transfer EURC. Its USDC messenger is the wrong spender for Circle’s [non-USDC transfer service](https://developers.circle.com/cctp/expanded-assets). [Review existing approvals and affected versions](https://github.com/suchapalaver/cctp-rs/issues/235). See [EURC execution limits](#eurc-execution-limits).
 
 cctp-rs is independently maintained community Rust tooling. It is not official
 Circle software, and protocol currency work is tracked publicly in the
@@ -182,7 +182,7 @@ decide whether EURC can be transferred. An approval transaction may succeed
 even if the subsequent transfer cannot. In 9.1.0, even the asset-aware helpers
 can submit requests to the USDC messenger when given EURC.
 
-On the development branch, `CctpV2Bridge` rejects EURC before RPC in its
+In this checkout, `CctpV2Bridge` rejects EURC before RPC in its
 allowance, approval, burn and transfer helpers. This includes raw addresses
 recognized as EURC on the source chain. The list is static. Unknown addresses
 and direct contract calls remain the caller's responsibility. Existing EURC
@@ -862,6 +862,8 @@ Start with [offline validation](#integration-validation). The
 [live testnet examples](#live-testnet-testing) require a testnet wallet.
 
 ## Contributing
+
+[Report security issues privately](SECURITY.md#report-a-problem).
 
 Contributions are welcome! Please feel free to submit a Pull Request.
 
