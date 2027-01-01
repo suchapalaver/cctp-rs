@@ -4,16 +4,20 @@
 
 use std::{
     fs::File,
-    io::{self, Write},
+    io,
     path::{Path, PathBuf},
 };
 
 use alloy_primitives::{TxHash, B256};
 use serde::{Deserialize, Serialize};
 
-use super::funded_v2::FundedV2Error;
+use super::{funded_v2::FundedV2Error, sync_json_record};
 
-pub(super) struct MintJournal(PathBuf);
+pub(super) struct MintJournal {
+    path: PathBuf,
+    burn: TxHash,
+    nonce: B256,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum JournalState {
@@ -37,14 +41,18 @@ struct SubmittedMint {
 }
 
 impl MintJournal {
-    pub(super) fn for_checkpoint(path: &Path) -> Self {
+    pub(super) fn for_checkpoint(path: &Path, burn: TxHash, nonce: B256) -> Self {
         let mut name = path.as_os_str().to_owned();
         name.push(".mint");
-        Self(name.into())
+        Self {
+            path: name.into(),
+            burn,
+            nonce,
+        }
     }
 
-    pub(super) fn inspect(&self, burn: TxHash, nonce: B256) -> Result<JournalState, FundedV2Error> {
-        let file = match File::open(&self.0) {
+    pub(super) fn inspect(&self) -> Result<JournalState, FundedV2Error> {
+        let file = match File::open(&self.path) {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(JournalState::Absent),
             Err(_) => return Err(FundedV2Error::MintJournalUnavailable),
@@ -54,7 +62,8 @@ impl MintJournal {
             serde_json::from_reader(io::BufReader::new(file));
         Ok(match record {
             Ok(record)
-                if (record.burn, record.nonce) == (burn, nonce) && !record.mint.is_zero() =>
+                if (record.burn, record.nonce) == (self.burn, self.nonce)
+                    && !record.mint.is_zero() =>
             {
                 JournalState::Recorded(record.mint)
             }
@@ -62,9 +71,9 @@ impl MintJournal {
         })
     }
 
-    pub(super) fn begin(&self, burn: TxHash, nonce: B256) -> Result<ArmedMint, FundedV2Error> {
+    pub(super) fn begin(&self) -> Result<ArmedMint, FundedV2Error> {
         // Only one process may arm this checkpoint. Never truncate an existing attempt.
-        let file = File::create_new(&self.0).map_err(|err| {
+        let file = File::create_new(&self.path).map_err(|err| {
             if err.kind() == io::ErrorKind::AlreadyExists {
                 FundedV2Error::MintSubmissionUnknown
             } else {
@@ -77,7 +86,7 @@ impl MintJournal {
         #[cfg(unix)]
         {
             let dir = self
-                .0
+                .path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
@@ -85,21 +94,18 @@ impl MintJournal {
                 .and_then(|dir| dir.sync_all())
                 .map_err(|_| FundedV2Error::MintJournalUnavailable)?;
         }
-        Ok(ArmedMint { file, burn, nonce })
+        Ok(ArmedMint {
+            file,
+            burn: self.burn,
+            nonce: self.nonce,
+        })
     }
 }
 
 impl ArmedMint {
     pub(super) fn record(self, mint: TxHash) -> Result<(), FundedV2Error> {
-        let Self {
-            mut file,
-            burn,
-            nonce,
-        } = self;
-        serde_json::to_writer(&mut file, &SubmittedMint { burn, nonce, mint })
-            .map_err(|_| FundedV2Error::MintJournalWrite { tx_hash: mint })?;
-        file.write_all(b"\n")
-            .and_then(|()| file.sync_all())
+        let Self { file, burn, nonce } = self;
+        sync_json_record(file, &SubmittedMint { burn, nonce, mint })
             .map_err(|_| FundedV2Error::MintJournalWrite { tx_hash: mint })
     }
 }
@@ -117,25 +123,19 @@ mod tests {
     #[test]
     fn missing_marker_is_distinct_from_an_empty_or_torn_marker() {
         let dir = TestDir::new();
-        let journal = MintJournal::for_checkpoint(&dir.path().join("burn.json"));
-        assert_eq!(journal.inspect(BURN, NONCE).unwrap(), JournalState::Absent);
-        let attempt = journal.begin(BURN, NONCE).unwrap();
-        assert_eq!(journal.inspect(BURN, NONCE).unwrap(), JournalState::Unknown);
+        let checkpoint = dir.path().join("burn.json");
+        let journal = MintJournal::for_checkpoint(&checkpoint, BURN, NONCE);
+        assert_eq!(journal.inspect().unwrap(), JournalState::Absent);
+        let attempt = journal.begin().unwrap();
+        assert_eq!(journal.inspect().unwrap(), JournalState::Unknown);
         attempt.record(MINT).unwrap();
-        assert_eq!(
-            journal.inspect(BURN, NONCE).unwrap(),
-            JournalState::Recorded(MINT)
-        );
-        assert_eq!(
-            journal.inspect(TxHash::ZERO, NONCE).unwrap(),
-            JournalState::Unknown
-        );
-        assert_eq!(
-            journal.inspect(BURN, B256::ZERO).unwrap(),
-            JournalState::Unknown
-        );
-        fs::write(&journal.0, b"{\"burn\":").unwrap();
-        assert_eq!(journal.inspect(BURN, NONCE).unwrap(), JournalState::Unknown);
+        assert_eq!(journal.inspect().unwrap(), JournalState::Recorded(MINT));
+        for (burn, nonce) in [(TxHash::ZERO, NONCE), (BURN, B256::ZERO)] {
+            let other = MintJournal::for_checkpoint(&checkpoint, burn, nonce);
+            assert_eq!(other.inspect().unwrap(), JournalState::Unknown);
+        }
+        fs::write(&journal.path, b"{\"burn\":").unwrap();
+        assert_eq!(journal.inspect().unwrap(), JournalState::Unknown);
     }
 
     #[test]
@@ -144,11 +144,11 @@ mod tests {
         let checkpoint = dir.path().join("burn.json");
         let ready = Barrier::new(2);
         let claim = || {
-            let journal = MintJournal::for_checkpoint(&checkpoint);
-            let observed = journal.inspect(BURN, NONCE);
+            let journal = MintJournal::for_checkpoint(&checkpoint, BURN, NONCE);
+            let observed = journal.inspect();
             ready.wait();
             assert_eq!(observed.unwrap(), JournalState::Absent);
-            journal.begin(BURN, NONCE)
+            journal.begin()
         };
         let attempts = thread::scope(|scope| {
             let a = scope.spawn(claim);

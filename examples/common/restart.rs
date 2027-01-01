@@ -5,7 +5,6 @@
 use std::{
     ffi::OsString,
     fs::File,
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -14,7 +13,8 @@ use alloy_primitives::{keccak256, Address, TxHash};
 use alloy_provider::Provider;
 use alloy_rpc_types::TransactionReceipt;
 use cctp_rs::{
-    CctpError, CctpV2, CctpV2Bridge, MintResult, ParsedV2Message, PollingConfig, V2BurnSelector,
+    AttestationBytes, CctpError, CctpV2, CctpV2Bridge, MintResult, ParsedV2Message, PollingConfig,
+    V2BurnSelector,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +23,9 @@ use super::mint_attempt::MintJournal;
 use super::restart_policy::{
     after_journal, after_nonce, check_recorded_receipt, MintAction, NonceAction, RecoveryMode,
 };
-use super::{confirm_destination, confirm_source, connect_route, read_signer, IrisEndpoint};
+use super::{
+    confirm_destination, confirm_source, connect_route, read_signer, sync_json_record, IrisEndpoint,
+};
 
 pub(super) enum Phase {
     Full,
@@ -66,7 +68,7 @@ pub(super) fn reserve_checkpoint(path: &Path) -> Result<File, FundedV2Error> {
 }
 
 pub(super) fn save_checkpoint(
-    mut file: File,
+    file: File,
     route: &FundedV2Route,
     owner: Address,
     burn: TxHash,
@@ -77,10 +79,7 @@ pub(super) fn save_checkpoint(
         owner,
         burn,
     };
-    serde_json::to_writer(&mut file, &saved).map_err(|_| FundedV2Error::CheckpointWrite)?;
-    file.write_all(b"\n")
-        .and_then(|()| file.sync_all())
-        .map_err(|_| FundedV2Error::CheckpointWrite)
+    sync_json_record(file, &saved).map_err(|_| FundedV2Error::CheckpointWrite)
 }
 
 pub(super) async fn recover(
@@ -127,44 +126,7 @@ pub(super) async fn recover(
     let already_relayed = match after_nonce(mode, bridge.is_message_received(&message).await)? {
         NonceAction::ReportReceipt => true,
         NonceAction::ReadJournal => {
-            let journal = MintJournal::for_checkpoint(path);
-            let nonce = ParsedV2Message::parse(&message)
-                .map_err(CctpError::from)?
-                .header()
-                .nonce();
-            match after_journal(journal.inspect(saved.burn, nonce)?)? {
-                MintAction::InspectReceipt(tx_hash) => {
-                    println!(
-                        "Checking recorded mint: {tx_hash} ({})",
-                        tx_url(destination_chain, tx_hash)
-                    );
-                    let receipt = destination
-                        .get_transaction_receipt(tx_hash)
-                        .await
-                        .map_err(CctpError::from)?;
-                    check_recorded_receipt(
-                        tx_hash,
-                        receipt.map(|receipt| (receipt.transaction_hash, receipt.status())),
-                    )?;
-                    false
-                }
-                MintAction::ClaimAttempt => {
-                    // The plan is not authorization. Only the exclusive claim permits a send.
-                    let attempt = journal.begin(saved.burn, nonce)?;
-                    match bridge
-                        .mint_if_needed(message.clone(), attestation, saved.owner)
-                        .await
-                        .map_err(|_| FundedV2Error::MintSubmissionUnknown)?
-                    {
-                        MintResult::AlreadyRelayed => true,
-                        MintResult::Minted(tx) => {
-                            attempt.record(tx)?;
-                            println!("Mint submitted: {tx} ({})", tx_url(destination_chain, tx));
-                            false
-                        }
-                    }
-                }
-            }
+            recover_unused(&bridge, &destination, path, &saved, &message, attestation).await?
         }
     };
     if already_relayed {
@@ -177,6 +139,56 @@ pub(super) async fn recover(
         saved.burn
     );
     Ok(())
+}
+
+// Returns true only when the nonce was observed as used; otherwise the caller waits.
+async fn recover_unused<P: Provider + Clone>(
+    bridge: &CctpV2Bridge<P>,
+    destination: &P,
+    path: &Path,
+    saved: &BurnCheckpoint,
+    message: &[u8],
+    attestation: AttestationBytes,
+) -> Result<bool, FundedV2Error> {
+    let nonce = ParsedV2Message::parse(message)
+        .map_err(CctpError::from)?
+        .header()
+        .nonce();
+    let journal = MintJournal::for_checkpoint(path, saved.burn, nonce);
+    let chain = *bridge.destination_chain();
+    match after_journal(journal.inspect()?)? {
+        MintAction::InspectReceipt(tx_hash) => {
+            println!(
+                "Checking recorded mint: {tx_hash} ({})",
+                tx_url(chain, tx_hash)
+            );
+            let receipt = destination
+                .get_transaction_receipt(tx_hash)
+                .await
+                .map_err(CctpError::from)?;
+            check_recorded_receipt(
+                tx_hash,
+                receipt.map(|receipt| (receipt.transaction_hash, receipt.status())),
+            )?;
+            Ok(false)
+        }
+        MintAction::ClaimAttempt => {
+            // The plan is not authorization. Only the exclusive claim permits a send.
+            let attempt = journal.begin()?;
+            match bridge
+                .mint_if_needed(message.to_vec(), attestation, saved.owner)
+                .await
+                .map_err(|_| FundedV2Error::MintSubmissionUnknown)?
+            {
+                MintResult::AlreadyRelayed => Ok(true),
+                MintResult::Minted(tx) => {
+                    attempt.record(tx)?;
+                    println!("Mint submitted: {tx} ({})", tx_url(chain, tx));
+                    Ok(false)
+                }
+            }
+        }
+    }
 }
 
 fn receipt_selector(

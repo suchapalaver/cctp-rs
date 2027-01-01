@@ -13,7 +13,14 @@ mod restart_process;
 #[cfg(test)]
 mod test_dir;
 
-use std::{env, ffi::OsString, process::ExitCode, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    fs::File,
+    io::{self, Write},
+    process::ExitCode,
+    time::Duration,
+};
 
 use alloy_chains::NamedChain;
 use alloy_network::EthereumWallet;
@@ -31,6 +38,7 @@ use funded_v2::{
 };
 use restart::Phase;
 use restart_policy::RecoveryMode;
+use serde::Serialize;
 use url::Url;
 
 const FAST_FEE_BUFFER_PERCENT: u32 = 20;
@@ -237,6 +245,12 @@ async fn validate(
         "PASSED: {destination_chain} reports receipt of the attested message for burn {burn}."
     );
     Ok(())
+}
+
+fn sync_json_record(mut file: File, record: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut file, record)?;
+    file.write_all(b"\n")?;
+    file.sync_all()
 }
 
 fn read_signer() -> Result<PrivateKeySigner, FundedV2Error> {

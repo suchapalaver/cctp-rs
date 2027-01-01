@@ -243,13 +243,7 @@ impl Fixture {
 
     async fn run(&self, phase: &str, succeeds: bool, expected: &str) {
         let mut child = self.spawn(phase);
-        let done = tokio::time::timeout(TIMEOUT, async {
-            while child.try_wait().unwrap().is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .is_ok();
+        let done = wait_until(|| child.try_wait().unwrap().is_some()).await;
         if !done {
             let _ = child.kill();
         }
@@ -262,19 +256,8 @@ impl Fixture {
 
     async fn interrupt_resume_at(&self, milestone: &str, reached: impl Fn() -> bool) {
         let mut child = self.spawn("resume");
-        let reached = tokio::time::timeout(TIMEOUT, async {
-            loop {
-                if child.try_wait().unwrap().is_some() {
-                    break false;
-                }
-                if reached() {
-                    break true;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or(false);
+        let done = wait_until(|| child.try_wait().unwrap().is_some() || reached()).await;
+        let reached = done && child.try_wait().unwrap().is_none() && reached();
         let killed = child.kill();
         let output = child.wait_with_output().unwrap();
         assert!(
@@ -292,7 +275,7 @@ impl Fixture {
     }
 
     async fn assert_one_send_per_chain(&self) {
-        for server in [&self.source, &self.dest] {
+        for (chain, server) in [("source", &self.source), ("destination", &self.dest)] {
             let sends = server
                 .received_requests()
                 .await
@@ -306,9 +289,19 @@ impl Fixture {
                     })
                 })
                 .count();
-            assert_eq!(sends, 1);
+            assert_eq!(sends, 1, "{chain} RPC write count");
         }
     }
+}
+
+async fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
+    tokio::time::timeout(TIMEOUT, async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 fn receipt(hash: TxHash, owner: Address, status: &str, logs: Vec<Value>) -> Value {
