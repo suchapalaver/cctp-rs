@@ -19,6 +19,26 @@ pub const MIN_NATIVE_BALANCE_WEI: u64 = 1_000_000_000_000_000;
 pub enum FundedV2Error {
     #[error(transparent)]
     Cctp(#[from] CctpError),
+    #[error(
+        "usage: [burn-only|resume|verify CHECKPOINT]; no arguments runs the original validation"
+    )]
+    InvalidPhase,
+    #[error("set EXECUTE_TRANSFER=true to authorize this testnet write phase")]
+    PhaseNotAuthorized,
+    #[error(
+        "could not reserve checkpoint; use a new path and do not retry a possibly submitted burn"
+    )]
+    CheckpointCreate,
+    #[error("could not write the checkpoint; recover using the burn hash printed above")]
+    CheckpointWrite,
+    #[error("could not read a valid burn checkpoint; check the path and original burn hash")]
+    CheckpointRead,
+    #[error("checkpoint does not match the configured route or wallet")]
+    CheckpointMismatch,
+    #[error("expected exactly one CCTP v2 MessageSent log in burn {tx_hash}")]
+    CheckpointBurnLog { tx_hash: TxHash },
+    #[error("the destination has not confirmed receipt; check the previous mint before attempting recovery again")]
+    CheckpointNotSettled,
     #[error("set TESTNET_PRIVATE_KEY to a valid testnet signing key")]
     InvalidSigningKey,
     #[error("funded examples require the Iris sandbox")]

@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2025 Semiotic AI, Inc.
+// SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -20,7 +21,7 @@ use alloy_primitives::{Address, FixedBytes};
 use alloy_provider::{Provider, ProviderBuilder};
 use cctp_rs::{AttestationFailureKind, CctpError, CctpV2Bridge, PollingConfig};
 use url::Url;
-use wiremock::matchers::method;
+use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn dummy_provider() -> impl Provider<Ethereum> + Clone {
@@ -37,6 +38,43 @@ fn bridge(api_override: Url) -> CctpV2Bridge<impl Provider<Ethereum> + Clone> {
         .recipient(Address::ZERO)
         .api_url_override(api_override)
         .build()
+}
+
+include!("fixtures/attested_v2.rs");
+
+#[tokio::test]
+async fn legacy_lookup_returns_the_first_ready_burn_even_on_the_same_route() {
+    let tx = FixedBytes::repeat_byte(0xab);
+    let first = ATTESTED_MESSAGE.to_vec();
+    let mut second = first.clone();
+    second[12..44].fill(0x42);
+    let burn = |message: &[u8], marker: u8| {
+        serde_json::json!({
+            "status": "complete",
+            "message": alloy_primitives::hex::encode_prefixed(message),
+            "attestation": alloy_primitives::hex::encode_prefixed([marker; 65]),
+        })
+    };
+    for (messages, expected) in [
+        ([burn(&first, 1), burn(&second, 2)], (&first, 1)),
+        ([burn(&second, 2), burn(&first, 1)], (&second, 2)),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v2/messages/0"))
+            .and(query_param("transactionHash", tx.to_string()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "messages": messages,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let actual = bridge(server.uri().parse().unwrap())
+            .get_attestation(tx, PollingConfig::try_new(1, 1).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(actual, (expected.0.clone(), vec![expected.1; 65]));
+    }
 }
 
 #[tokio::test]

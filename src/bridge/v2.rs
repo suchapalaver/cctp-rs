@@ -27,6 +27,9 @@ use url::Url;
 
 use super::transfer_mode::TransferMode;
 
+mod recovery;
+pub use recovery::V2BurnSelector;
+
 /// Result of attempting to mint on the destination chain
 ///
 /// CCTP v2 is permissionless - anyone can relay a message once Circle's attestation
@@ -753,6 +756,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// This method polls the Iris API until the attestation is ready or times out.
     /// Unlike CCTP v1 which uses message hashes, v2 uses the transaction hash directly.
     /// The source domain is automatically derived from the bridge's configured source chain.
+    /// If several entries are ready, this returns the first ready entry in Iris response order,
+    /// regardless of route. It does not identify a particular burn. Use
+    /// [`Self::get_burn_attestation`] when recovering a specific burn.
     ///
     /// **Important**: For v2 transfers, the `MessageSent` event log contains a "template" message
     /// with zeros in the nonce field. Circle's attestation service fills in the actual nonce
@@ -802,6 +808,23 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         &self,
         tx_hash: TxHash,
         polling_config: PollingConfig,
+    ) -> Result<(Vec<u8>, AttestationBytes)> {
+        self.poll_attestation(
+            tx_hash,
+            polling_config,
+            |response: V2AttestationResponse| {
+                let count = response.messages.len();
+                Ok((count, select_v2_attestation(&response.into_states())))
+            },
+        )
+        .await
+    }
+
+    async fn poll_attestation<R: serde::de::DeserializeOwned>(
+        &self,
+        tx_hash: TxHash,
+        polling_config: PollingConfig,
+        select: impl Fn(R) -> Result<(usize, V2AttestationOutcome)>,
     ) -> Result<(Vec<u8>, AttestationBytes)> {
         let max_attempts = polling_config.max_attempts();
         let poll_interval = polling_config.poll_interval_secs();
@@ -876,30 +899,23 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                         // Get response body as text first for better error logging
                         let response_text = response.text().await?;
 
-                        // Parse v2 response format (array of messages)
-                        let v2_response: V2AttestationResponse =
-                            match serde_json::from_str(&response_text) {
-                                Ok(response) => response,
-                                Err(e) => {
-                                    error!(
-                                        error = %e,
-                                        response_body = %response_text,
-                                        tx_hash = %tx_hash,
-                                        attempt = attempt,
-                                        event = "attestation_decode_failed"
-                                    );
-                                    sleep(Duration::from_secs(poll_interval)).await;
-                                    return Ok(None);
-                                }
-                            };
+                        let v2_response: R = match serde_json::from_str(&response_text) {
+                            Ok(response) => response,
+                            Err(e) => {
+                                error!(
+                                    error = %e,
+                                    response_body = %response_text,
+                                    tx_hash = %tx_hash,
+                                    attempt = attempt,
+                                    event = "attestation_decode_failed"
+                                );
+                                sleep(Duration::from_secs(poll_interval)).await;
+                                return Ok(None);
+                            }
+                        };
 
-                        // V2 can return several messages for one transaction. Pick
-                        // the right action by scanning the whole array rather than
-                        // trusting the first entry — the first could be pending or
-                        // failed while a sibling carries usable attestation data.
-                        let message_count = v2_response.messages.len();
-                        let attestation_states = v2_response.into_states();
-                        match select_v2_attestation(&attestation_states) {
+                        let (message_count, outcome) = select(v2_response)?;
+                        match outcome {
                             V2AttestationOutcome::Ready {
                                 message: message_bytes,
                                 attestation: attestation_bytes,

@@ -164,7 +164,7 @@ mod provider;
 // Public API - minimal surface for 1.0.0 stability
 pub use bridge::{
     batch_token_state, Cctp, CctpBridge, CctpV2 as CctpV2Bridge, MintResult, PollingConfig,
-    ReceiptPolling, TokenState, TransferMode,
+    ReceiptPolling, TokenState, TransferMode, V2BurnSelector,
 };
 pub use chain::addresses::{
     ARBITRUM_SEPOLIA_USDC_ADDRESS, ARBITRUM_USDC_ADDRESS, AVALANCHE_FUJI_USDC_ADDRESS,
