@@ -311,8 +311,12 @@ impl Fixture {
                             // Independent mock servers let both synchronous responders hold
                             // the final preflight reply before either client claims the journal.
                             if preflight.as_ref().is_some_and(|gate| {
-                                endpoint_nonce_reads.fetch_add(1, Ordering::Relaxed) == 1
-                                    && !gate.wait_for_peer()
+                                let read_number = endpoint_nonce_reads.fetch_add(1, Ordering::Relaxed) + 1;
+                                if read_number != 2 {
+                                    return false;
+                                }
+                                assert!(!journal.exists(), "preflight arrived after a claim");
+                                !gate.wait_for_peer()
                             }) {
                                 return rpc_error("peer did not reach the mint preflight");
                             }
@@ -1167,12 +1171,28 @@ async fn restart_does_not_reburn_when_process_dies_before_the_source_reply() {
 
 #[tokio::test]
 async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() {
-    struct PendingMint(Child);
+    struct Contender(Option<Child>);
 
-    impl Drop for PendingMint {
+    impl Contender {
+        fn has_exited(&mut self) -> bool {
+            self.0.as_mut().unwrap().try_wait().unwrap().is_some()
+        }
+
+        fn stop(&mut self) {
+            let _ = self.0.as_mut().unwrap().kill();
+        }
+
+        fn output(mut self) -> Output {
+            self.0.take().unwrap().wait_with_output().unwrap()
+        }
+    }
+
+    impl Drop for Contender {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
     }
 
@@ -1196,52 +1216,42 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
     let mint_sends = || async {
         rpc_count(&fixture.dest, is_rpc_send).await + rpc_count(&race.competitor, is_rpc_send).await
     };
-    let mut first = fixture.spawn(Resume);
-    let mut second = match fixture
-        .command(Resume)
-        .env("DESTINATION_RPC_URL", race.competitor.uri())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            drop(PendingMint(first));
-            panic!("could not start the second contender: {error}");
+    let mut first = Contender(Some(fixture.spawn(Resume)));
+    let mut second = Contender(Some(
+        fixture
+            .command(Resume)
+            .env("DESTINATION_RPC_URL", race.competitor.uri())
+            .spawn()
+            .unwrap(),
+    ));
+
+    let _ = wait_until(|| first.has_exited() || second.has_exited()).await;
+    let (mut winner, loser, verify_rpc) = match (first.has_exited(), second.has_exited()) {
+        (false, true) => (first, second, &race.competitor),
+        (true, false) => (second, first, &fixture.dest),
+        _ => {
+            first.stop();
+            second.stop();
+            drop(release_reply);
+            let first = first.output();
+            let second = second.output();
+            assert_eq!(
+                mint_sends().await,
+                1,
+                "destination broadcasts during the race"
+            );
+            panic!(
+                "expected one claim loser and one pending mint: first:\n{}\nsecond:\n{}",
+                output_text(&first),
+                output_text(&second),
+            );
         }
     };
-
-    let _ =
-        wait_until(|| first.try_wait().unwrap().is_some() || second.try_wait().unwrap().is_some())
-            .await;
-    let (mut winner, loser, verify_rpc) =
-        match (first.try_wait().unwrap(), second.try_wait().unwrap()) {
-            (None, Some(_)) => (PendingMint(first), second, &race.competitor),
-            (Some(_), None) => (PendingMint(second), first, &fixture.dest),
-            _ => {
-                let _ = first.kill();
-                let _ = second.kill();
-                drop(release_reply);
-                let first = first.wait_with_output().unwrap();
-                let second = second.wait_with_output().unwrap();
-                assert_eq!(
-                    mint_sends().await,
-                    1,
-                    "destination broadcasts during the race"
-                );
-                panic!(
-                    "expected one claim loser and one pending mint: first:\n{}\nsecond:\n{}",
-                    output_text(&first),
-                    output_text(&second),
-                );
-            }
-        };
     assert!(wait_until(|| fixture.received_mint.lock().unwrap().is_some()).await);
     assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 4);
     assert_eq!(*race.preflight.arrived.lock().unwrap(), 2);
-    assert_outcome(
-        &loser.wait_with_output().unwrap(),
-        Outcome::SubmissionUnknown,
-    );
-    assert_eq!(winner.0.try_wait().unwrap(), None);
+    assert_outcome(&loser.output(), Outcome::SubmissionUnknown);
+    assert!(!winner.has_exited());
     let pending = saved_files(fixture.home.path());
     assert_eq!(
         pending.get(Path::new("burn.json.mint")).map(Vec::as_slice),
@@ -1256,7 +1266,7 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
     fixture.verify_at(verify_rpc, false).await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
     fixture.verify_at(verify_rpc, true).await;
-    assert_eq!(winner.0.try_wait().unwrap(), None);
+    assert!(!winner.has_exited());
     assert!(matches!(
         race.reply_release.try_lock(),
         Err(std::sync::TryLockError::WouldBlock)
