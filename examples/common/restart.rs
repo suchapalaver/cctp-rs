@@ -4,34 +4,34 @@
 
 use std::{
     ffi::OsString,
-    fs::File,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-use alloy_network::EthereumWallet;
-use alloy_primitives::{keccak256, Address, Bytes, TxHash};
-use alloy_rpc_types::TransactionReceipt;
-use cctp_rs::{
-    AttestationBytes, CctpError, CctpV2, CctpV2Bridge, MessageTransmitterV2Contract,
-    ParsedV2Message, PollingConfig, V2BurnSelector, DEFAULT_TIMEOUT_SECS,
-};
-use serde::{Deserialize, Serialize};
-
-use super::funded_v2::{tx_url, FundedV2Error, FundedV2Route};
+use super::checkpoint::BurnCheckpoint;
+use super::funded_v2::{redacted_rpc_url, rpc_url_for, tx_url, FundedV2Error, FundedV2Route};
 use super::mint_attempt::MintJournal;
 use super::restart_policy::{
     after_journal, after_nonce, check_recorded_receipt, MintAction, NonceAction, RecoveryMode,
 };
 use super::{
-    confirm_destination, confirm_source, connect_route, read_signer, sync_json_record,
-    IrisEndpoint, TestnetProvider,
+    check_network, confirm_destination, confirm_source, connect_route, read_signer, IrisEndpoint,
+    TestnetProvider,
+};
+use alloy_network::EthereumWallet;
+use alloy_primitives::{keccak256, Address, Bytes, TxHash, B256};
+use alloy_provider::{Provider, ProviderBuilder};
+use alloy_rpc_types::TransactionReceipt;
+use cctp_rs::{
+    AttestationBytes, CctpError, CctpV2, CctpV2Bridge, MessageTransmitterV2Contract, PollingConfig,
+    V2BurnSelector, DEFAULT_TIMEOUT_SECS,
 };
 
 pub(super) enum Phase {
     Full,
     BurnOnly(PathBuf),
     Resume(PathBuf),
+    RecordEvidence(PathBuf),
     Verify(PathBuf),
 }
 
@@ -50,97 +50,140 @@ impl Phase {
         match command.to_str() {
             Some("burn-only") => Ok(Self::BurnOnly(path.into())),
             Some("resume") => Ok(Self::Resume(path.into())),
+            Some("record-evidence") => Ok(Self::RecordEvidence(path.into())),
             Some("verify") => Ok(Self::Verify(path.into())),
             _ => Err(FundedV2Error::InvalidPhase),
         }
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct BurnCheckpoint {
-    source: u64,
-    destination: u64,
-    owner: Address,
-    burn: TxHash,
+pub(super) async fn verify(path: &Path) -> Result<(), FundedV2Error> {
+    let saved = BurnCheckpoint::load(path)?;
+    let route = saved.configured_route()?;
+    let nonce = saved.load_saved_nonce(path, route)?;
+    let chain = route.destination_chain();
+    let url = rpc_url_for(chain, "DESTINATION_RPC_URL")?;
+    println!("Destination RPC: {}", redacted_rpc_url(&url));
+    let destination = ProviderBuilder::new()
+        .disable_recommended_fillers()
+        .connect_http(url);
+    check_network(&destination, chain).await?;
+    let transmitter =
+        MessageTransmitterV2Contract::new(chain.message_transmitter_v2_address()?, destination);
+    after_nonce(
+        RecoveryMode::Verify,
+        transmitter
+            .is_message_received(nonce.into())
+            .await
+            .map_err(CctpError::from),
+    )?;
+    report_received(chain, saved.burn);
+    Ok(())
 }
 
-pub(super) fn reserve_checkpoint(path: &Path) -> Result<File, FundedV2Error> {
-    MintJournal::ensure_absent_for(path)?;
-    File::create_new(path).map_err(|_| FundedV2Error::CheckpointCreate)
-}
-
-pub(super) fn save_checkpoint(
-    file: File,
-    route: &FundedV2Route,
-    owner: Address,
-    burn: TxHash,
+pub(super) async fn record_evidence(
+    path: &Path,
+    polling: PollingConfig,
+    iris: &IrisEndpoint,
 ) -> Result<(), FundedV2Error> {
-    let saved = BurnCheckpoint {
-        source: route.source_chain().into(),
-        destination: route.destination_chain().into(),
-        owner,
-        burn,
-    };
-    sync_json_record(file, &saved).map_err(|_| FundedV2Error::CheckpointWrite)
+    let saved = BurnCheckpoint::load(path)?;
+    let route = saved.configured_route()?;
+    let chain = route.source_chain();
+    let url = rpc_url_for(chain, "SOURCE_RPC_URL")?;
+    println!("Source RPC: {}", redacted_rpc_url(&url));
+    let source = ProviderBuilder::new()
+        .disable_recommended_fillers()
+        .connect_http(url);
+    check_network(&source, chain).await?;
+    let bridge = CctpV2Bridge::from_route(route)
+        .source_provider(source.clone())
+        // Exact attestation lookup uses the source provider and Iris only.
+        .destination_provider(source.clone())
+        .recipient(saved.owner)
+        .maybe_api_url_override(iris.override_url())
+        .build();
+    let (message, _) = exact_attestation(&bridge, &source, saved.burn, polling, iris).await?;
+    saved.save_evidence(path, route, &message)?;
+    println!(
+        "Recorded receipt evidence for burn {}; no transaction submitted.",
+        saved.burn
+    );
+    Ok(())
 }
 
 pub(super) async fn recover(
     route: &FundedV2Route,
     path: &Path,
     polling: PollingConfig,
-    mode: RecoveryMode,
     iris: &IrisEndpoint,
 ) -> Result<(), FundedV2Error> {
-    let input = File::open(path).map_err(|_| FundedV2Error::CheckpointRead)?;
-    let saved: BurnCheckpoint = serde_json::from_reader(std::io::BufReader::new(input))
-        .map_err(|_| FundedV2Error::CheckpointRead)?;
-    let source_chain = route.source_chain();
-    let destination_chain = route.destination_chain();
-    if (saved.source, saved.destination) != (source_chain.into(), destination_chain.into()) {
+    let saved = BurnCheckpoint::load(path)?;
+    saved.check_route(route.route)?;
+    let signer = read_signer()?;
+    if saved.owner != signer.address() {
         return Err(FundedV2Error::CheckpointMismatch);
     }
-    let wallet = match mode {
-        RecoveryMode::Resume => {
-            let signer = read_signer()?;
-            if saved.owner != signer.address() {
-                return Err(FundedV2Error::CheckpointMismatch);
-            }
-            EthereumWallet::from(signer)
-        }
-        // An empty wallet cannot sign even if receipt state changes during replay.
-        RecoveryMode::Verify => EthereumWallet::default(),
-    };
-    let [source, destination] = connect_route(route, saved.owner, wallet).await?;
+    let [source, destination] =
+        connect_route(route, saved.owner, EthereumWallet::from(signer)).await?;
     let bridge = CctpV2Bridge::from_route(route.route)
         .source_provider(source.clone())
         .destination_provider(destination.clone())
         .recipient(saved.owner)
         .maybe_api_url_override(iris.override_url())
         .build();
-    iris.check(&bridge.api_url())?;
-    let receipt = confirm_source(&source, saved.burn).await?;
-    let transmitter = source_chain.message_transmitter_v2_address()?;
-    let selector = receipt_selector(&receipt, transmitter, saved.burn)?;
-    println!("Recovering burn {} ({selector:?})", saved.burn);
-    let (message, attestation) = bridge
-        .get_burn_attestation(saved.burn, selector, polling)
-        .await?;
-    let already_relayed = match after_nonce(mode, bridge.is_message_received(&message).await)? {
+    let (message, attestation) =
+        exact_attestation(&bridge, &source, saved.burn, polling, iris).await?;
+    // Verification may need this even if the destination send never returns a hash.
+    let nonce = saved.save_evidence(path, route.route, &message)?;
+    let already_relayed = match after_nonce(
+        RecoveryMode::Resume,
+        bridge.is_message_received(&message).await,
+    )? {
         NonceAction::ReportReceipt => true,
         NonceAction::ReadJournal => {
-            recover_unused(&bridge, &destination, path, &saved, &message, attestation).await?
+            recover_unused(
+                &bridge,
+                &destination,
+                path,
+                &saved,
+                nonce,
+                &message,
+                attestation,
+            )
+            .await?
         }
     };
     if already_relayed {
-        println!("AlreadyRelayed: destination reports the exact nonce as used");
+        report_received(route.destination_chain(), saved.burn);
     } else {
         confirm_destination(&bridge, &message).await?;
+        println!(
+            "PASSED: {} reports receipt for burn {}.",
+            route.destination_chain(),
+            saved.burn
+        );
     }
-    println!(
-        "PASSED: {destination_chain} reports receipt for burn {}.",
-        saved.burn
-    );
     Ok(())
+}
+
+fn report_received(chain: alloy_chains::NamedChain, burn: TxHash) {
+    println!("AlreadyRelayed: destination reports the exact nonce as used");
+    println!("PASSED: {chain} reports receipt for burn {burn}.");
+}
+
+async fn exact_attestation<P: Provider + Clone>(
+    bridge: &CctpV2Bridge<P>,
+    source: &P,
+    burn: TxHash,
+    polling: PollingConfig,
+    iris: &IrisEndpoint,
+) -> Result<(Vec<u8>, AttestationBytes), FundedV2Error> {
+    iris.check(&bridge.api_url())?;
+    let receipt = confirm_source(source, burn).await?;
+    let transmitter = bridge.source_chain().message_transmitter_v2_address()?;
+    let selector = receipt_selector(&receipt, transmitter, burn)?;
+    println!("Resolving burn {burn} ({selector:?})");
+    Ok(bridge.get_burn_attestation(burn, selector, polling).await?)
 }
 
 // Returns true only when the nonce was observed as used; otherwise the caller waits.
@@ -149,13 +192,10 @@ async fn recover_unused<P: TestnetProvider>(
     destination: &P,
     path: &Path,
     saved: &BurnCheckpoint,
+    nonce: B256,
     message: &[u8],
     attestation: AttestationBytes,
 ) -> Result<bool, FundedV2Error> {
-    let nonce = ParsedV2Message::parse(message)
-        .map_err(CctpError::from)?
-        .header()
-        .nonce();
     let journal = MintJournal::for_checkpoint(path, saved.burn, nonce);
     let chain = *bridge.destination_chain();
     match after_journal(journal.inspect()?)? {

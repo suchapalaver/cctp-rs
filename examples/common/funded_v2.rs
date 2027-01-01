@@ -20,7 +20,7 @@ pub enum FundedV2Error {
     #[error(transparent)]
     Cctp(#[from] CctpError),
     #[error(
-        "usage: [burn-only|resume|verify CHECKPOINT]; no arguments runs the original validation"
+        "usage: [burn-only|resume|record-evidence|verify CHECKPOINT]; no arguments runs the original validation"
     )]
     InvalidPhase,
     #[error("set EXECUTE_TRANSFER=true to authorize this testnet write phase")]
@@ -31,12 +31,24 @@ pub enum FundedV2Error {
     CheckpointCreate,
     #[error("a mint journal already exists for this checkpoint path; no burn was submitted")]
     CheckpointMintJournalExists,
+    #[error("receipt evidence already exists for this checkpoint path; no burn was submitted")]
+    CheckpointReceiptEvidenceExists,
     #[error("could not write the checkpoint; recover using the burn hash printed above")]
     CheckpointWrite,
     #[error("could not read a valid burn checkpoint; check the path and original burn hash")]
     CheckpointRead,
     #[error("checkpoint does not match the configured route or wallet")]
     CheckpointMismatch,
+    #[error("no saved receipt evidence; run record-evidence with the original checkpoint while the source RPC and Iris are available")]
+    ReceiptEvidenceMissing,
+    #[error(
+        "could not read valid receipt evidence; see TESTNET_VALIDATION.md for read-only recovery"
+    )]
+    ReceiptEvidenceInvalid,
+    #[error("saved receipt evidence does not match the burn checkpoint, route, or attested nonce")]
+    ReceiptEvidenceMismatch,
+    #[error("could not save receipt evidence; no mint was submitted by this invocation")]
+    ReceiptEvidenceWrite,
     #[error("expected exactly one CCTP v2 MessageSent log in burn {tx_hash}")]
     CheckpointBurnLog { tx_hash: TxHash },
     #[error("the destination has not confirmed receipt; check the previous mint before attempting recovery again")]
@@ -140,11 +152,7 @@ impl FundedV2Route {
     pub fn from_env() -> Result<Self, FundedV2Error> {
         let source_chain = chain_from_env("SOURCE_CHAIN", DEFAULT_SOURCE_CHAIN)?;
         let destination_chain = chain_from_env("DESTINATION_CHAIN", DEFAULT_DESTINATION_CHAIN)?;
-        let route = CctpV2Route::new(source_chain, destination_chain)?;
-
-        if !source_chain.is_testnet() || !destination_chain.is_testnet() {
-            return Err(FundedV2Error::MainnetRoute);
-        }
+        let route = testnet_route(source_chain, destination_chain)?;
 
         Ok(Self {
             route,
@@ -192,7 +200,21 @@ pub fn supported_testnet_routes() -> &'static str {
     "sepolia, arbitrum-sepolia, base-sepolia, optimism-sepolia, avalanche-fuji, polygon-amoy"
 }
 
-fn chain_from_env(env_var: &str, default: NamedChain) -> Result<NamedChain, FundedV2Error> {
+pub(super) fn testnet_route(
+    source: NamedChain,
+    destination: NamedChain,
+) -> Result<CctpV2Route, FundedV2Error> {
+    let route = CctpV2Route::new(source, destination)?;
+    if !source.is_testnet() || !destination.is_testnet() {
+        return Err(FundedV2Error::MainnetRoute);
+    }
+    Ok(route)
+}
+
+pub(super) fn chain_from_env(
+    env_var: &str,
+    default: NamedChain,
+) -> Result<NamedChain, FundedV2Error> {
     match env::var(env_var) {
         Ok(raw) if !raw.trim().is_empty() => parse_chain(env_var, &raw),
         _ => Ok(default),
@@ -221,7 +243,7 @@ fn parse_chain(env_var: &str, raw: &str) -> Result<NamedChain, FundedV2Error> {
     Ok(chain)
 }
 
-fn rpc_url_for(chain: NamedChain, generic_env_var: &str) -> Result<Url, FundedV2Error> {
+pub(super) fn rpc_url_for(chain: NamedChain, generic_env_var: &str) -> Result<Url, FundedV2Error> {
     if let Ok(raw) = env::var(generic_env_var) {
         if !raw.trim().is_empty() {
             return parse_rpc_url(generic_env_var, &raw);
