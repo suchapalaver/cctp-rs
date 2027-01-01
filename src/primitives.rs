@@ -200,13 +200,15 @@ impl CctpTransferAsset {
             Self::Usdc => usdc_evm_token_address(chain).ok_or_else(|| {
                 unsupported_asset_chain(self, chain, "USDC is not configured for this bridge chain")
             }),
-            Self::Eurc => eurc_evm_token_address(chain).ok_or_else(|| {
-                unsupported_asset_chain(
-                    self,
-                    chain,
-                    "EURC CCTP is currently modeled only for Ethereum and Base",
-                )
-            }),
+            Self::Eurc => addresses::known_eurc_address(chain)
+                .filter(|_| self.is_supported_on_v2_bridge_chain(chain))
+                .ok_or_else(|| {
+                    unsupported_asset_chain(
+                        self,
+                        chain,
+                        "EURC CCTP is currently modeled only for Ethereum and Base",
+                    )
+                }),
             Self::Usyc => Err(unsupported_asset_chain(
                 self,
                 chain,
@@ -589,16 +591,6 @@ fn usdc_evm_token_address(chain: NamedChain) -> Option<Address> {
         NamedChain::CronosTestnet => addresses::CRONOS_TESTNET_USDC_ADDRESS,
         NamedChain::Plasma => addresses::PLASMA_USDC_ADDRESS,
         NamedChain::PlasmaTestnet => addresses::PLASMA_TESTNET_USDC_ADDRESS,
-        _ => return None,
-    })
-}
-
-fn eurc_evm_token_address(chain: NamedChain) -> Option<Address> {
-    Some(match chain {
-        NamedChain::Mainnet => addresses::ETHEREUM_EURC_ADDRESS,
-        NamedChain::Sepolia => addresses::ETHEREUM_SEPOLIA_EURC_ADDRESS,
-        NamedChain::Base => addresses::BASE_EURC_ADDRESS,
-        NamedChain::BaseSepolia => addresses::BASE_SEPOLIA_EURC_ADDRESS,
         _ => return None,
     })
 }

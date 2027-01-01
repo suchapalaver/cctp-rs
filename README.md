@@ -182,6 +182,12 @@ decide whether EURC can be transferred. An approval transaction may succeed
 even if the subsequent transfer cannot. In 9.1.0, even the asset-aware helpers
 can submit requests to the USDC messenger when given EURC.
 
+On the development branch, `CctpV2Bridge` rejects EURC before RPC in its
+allowance, approval, burn and transfer helpers. This includes raw addresses
+recognized as EURC on the source chain. The list is static. Unknown addresses
+and direct contract calls remain the caller's responsibility. Existing EURC
+address lookups still work. The guard does not revoke previous approvals.
+
 The USDC fee and Fast Transfer allowance helpers do not implement the
 non-USDC quote and allowance APIs. Supplying a custom `maxFee` cannot change
 the spender, entry contract or fee currency. Track integration in

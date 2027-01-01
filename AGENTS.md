@@ -72,9 +72,10 @@ behavior.
 - **Mainnet vs testnet hit different Iris hosts** (`iris-api.circle.com` vs
   `iris-api-sandbox.circle.com`). Selection is automatic from the chain — but
   if you stub the API in tests, stub both.
-- **Use asset-aware helpers for USDC.** Raw token-address wrappers cannot
-  validate the token's approval target or entry contract. EURC requires a
-  per-token manager and a separate quote and service. See the
+- **Use asset-aware helpers for USDC.** The V2 bridge rejects known
+  source-chain EURC addresses before RPC, including raw address arguments.
+  Keep EURC lookups separate from execution. Unknown tokens and direct
+  contract calls still require independent spender and service checks. See the
   [EURC execution limits](README.md#eurc-execution-limits).
 - **Fast Transfer allowance is global.** `get_fast_transfer_allowance()` checks
   Circle's USDC allowance pool for the selected Iris environment, not a
