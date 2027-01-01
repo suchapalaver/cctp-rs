@@ -60,7 +60,9 @@ const FORWARDING_SERVICE_QUERY_PARAMETER: &str = "forward";
 ///
 /// **Use USDC for approvals and burns.** The SDK does not implement
 /// [Circle's EURC transfer service](https://developers.circle.com/cctp/expanded-assets).
-/// Its spender and entry contract differ from the USDC messenger.
+/// Allowance, approval, burn and transfer helpers reject known source-chain
+/// EURC addresses before RPC, including when passed as raw addresses.
+/// Unknown addresses remain the caller's responsibility.
 ///
 /// This struct provides the core functionality for bridging USDC
 /// across chains using Circle's Cross-Chain Transfer Protocol v2 with support
@@ -222,6 +224,20 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// Returns the CCTP v2 token messenger contract address
     pub fn token_messenger_v2_contract(&self) -> Result<Address> {
         self.source_chain.token_messenger_v2_address()
+    }
+
+    // Asset and raw-address paths converge here before any source RPC.
+    // Address lookup remains available independently of execution eligibility.
+    fn token_messenger_for_token(&self, token: Address) -> Result<Address> {
+        if crate::chain::addresses::known_eurc_address(self.source_chain) == Some(token) {
+            return Err(CctpError::UnsupportedAssetRoute {
+                asset: CctpTransferAsset::Eurc,
+                source_chain: self.source_chain,
+                destination_chain: self.destination_chain,
+                reason: "EURC requires TokenManager approval and CrossChainTokenService".into(),
+            });
+        }
+        self.token_messenger_v2_contract()
     }
 
     /// Returns the CCTP v2 message transmitter contract address
@@ -1033,7 +1049,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         if self.transfer_mode.is_forwarding() && max_fee >= amount {
             return Err(AmountError::ForwardingFeeNotLessThanAmount { max_fee, amount }.into());
         }
-        let token_messenger_address = self.token_messenger_v2_contract()?;
+        let token_messenger_address = self.token_messenger_for_token(token_address)?;
         let destination_domain = self.destination_domain_id()?;
 
         let token_messenger =
@@ -1552,7 +1568,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// # }
     /// ```
     pub async fn get_allowance(&self, token_address: Address, owner: Address) -> Result<U256> {
-        let spender = self.token_messenger_v2_contract()?;
+        let spender = self.token_messenger_for_token(token_address)?;
         let erc20 = Erc20Contract::new(token_address, self.source_provider.clone());
 
         Ok(erc20.allowance(owner, spender).await?)
@@ -1619,7 +1635,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         owner: Address,
         amount: U256,
     ) -> Result<TxHash> {
-        let spender = self.token_messenger_v2_contract()?;
+        let spender = self.token_messenger_for_token(token_address)?;
         let erc20 = Erc20Contract::new(token_address, self.source_provider.clone());
 
         let tx_request = erc20.approve_transaction(owner, spender, amount);
@@ -4438,8 +4454,88 @@ mod tests {
             );
         }
 
+        #[rstest]
+        #[case(NamedChain::Mainnet, NamedChain::Base)]
+        #[case(NamedChain::Base, NamedChain::Mainnet)]
+        #[case(NamedChain::Sepolia, NamedChain::BaseSepolia)]
+        #[case(NamedChain::BaseSepolia, NamedChain::Sepolia)]
         #[tokio::test]
-        async fn burn_asset_uses_validated_eurc_token_address() {
+        async fn eurc_metadata_never_authorizes_messenger_rpc(
+            #[case] source: NamedChain,
+            #[case] destination: NamedChain,
+        ) {
+            let (mut bridge, captured) =
+                build_bridge_for_route(source, destination, TransferMode::Standard);
+            let iris = wiremock::MockServer::start().await;
+            bridge.api_url_override = Some(Url::parse(&iris.uri()).expect("mock Iris URL"));
+            let asset = CctpTransferAsset::Eurc;
+            let token = bridge
+                .source_token_address(asset)
+                .expect("source EURC metadata");
+            let owner = Address::repeat_byte(0xaa);
+            let amount = U256::from(1_000_000);
+            assert_ne!(
+                token,
+                bridge
+                    .destination_token_address(asset)
+                    .expect("destination EURC metadata")
+            );
+
+            let rejected = |result: Result<()>| {
+                assert!(
+                    matches!(
+                        result,
+                        Err(CctpError::UnsupportedAssetRoute {
+                            asset: CctpTransferAsset::Eurc,
+                            source_chain,
+                            destination_chain,
+                            ..
+                        }) if source_chain == source && destination_chain == destination
+                    ),
+                    "{result:?}"
+                );
+            };
+            rejected(bridge.get_asset_allowance(asset, owner).await.map(drop));
+            rejected(bridge.get_allowance(token, owner).await.map(drop));
+            rejected(bridge.approve_asset(asset, owner, amount).await.map(drop));
+            rejected(bridge.approve(token, owner, amount).await.map(drop));
+            rejected(
+                bridge
+                    .ensure_asset_approval(asset, owner, amount)
+                    .await
+                    .map(drop),
+            );
+            rejected(bridge.ensure_approval(token, owner, amount).await.map(drop));
+            rejected(bridge.burn_asset(asset, amount, owner).await.map(drop));
+            rejected(bridge.burn(amount, owner, token).await.map(drop));
+            rejected(bridge.transfer_asset(asset, amount, owner).await.map(drop));
+            rejected(bridge.transfer(amount, owner, token).await.map(drop));
+            assert!(captured.lock().expect("captured-request mutex").is_empty());
+            assert!(iris
+                .received_requests()
+                .await
+                .expect("recorded requests")
+                .is_empty());
+        }
+
+        #[tokio::test]
+        async fn usdc_allowance_and_approval_still_reach_rpc() {
+            let (bridge, captured) = build_bridge(TransferMode::Standard);
+            let owner = Address::repeat_byte(0xaa);
+            let approval = bridge
+                .ensure_asset_approval(CctpTransferAsset::Usdc, owner, U256::from(43))
+                .await
+                .expect("mock allowance is 42");
+            assert!(approval.is_some());
+            let requests = captured.lock().expect("captured-request mutex");
+            assert_eq!(
+                requests.iter().map(|r| r.method()).collect::<Vec<_>>(),
+                ["eth_call", "eth_sendTransaction"]
+            );
+        }
+
+        #[tokio::test]
+        async fn burn_asset_uses_validated_usdc_token_address() {
             let (bridge, captured) = build_bridge_for_route(
                 NamedChain::Mainnet,
                 NamedChain::Base,
@@ -4449,9 +4545,9 @@ mod tests {
             let amount = U256::from(1_000_000_u64);
 
             bridge
-                .burn_asset(CctpTransferAsset::Eurc, amount, from)
+                .burn_asset(CctpTransferAsset::Usdc, amount, from)
                 .await
-                .expect("EURC Ethereum -> Base should submit a burn");
+                .expect("USDC Ethereum -> Base should submit a burn");
 
             let requests = captured.lock().expect("captured-request mutex");
             assert_eq!(requests.len(), 1);
@@ -4469,9 +4565,9 @@ mod tests {
 
             assert_eq!(
                 decoded.burnToken,
-                CctpTransferAsset::Eurc
+                CctpTransferAsset::Usdc
                     .v2_bridge_token_address(NamedChain::Mainnet)
-                    .expect("Ethereum EURC token address")
+                    .expect("Ethereum USDC token address")
             );
             assert_eq!(decoded.destinationDomain, DomainId::Base.as_u32());
         }

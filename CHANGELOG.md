@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reject EURC allowance checks, approvals, burns and transfers through
+  `CctpV2Bridge` before RPC. This covers asset helpers and known source-chain
+  EURC addresses. Address lookups remain available. Existing approvals are
+  unchanged ([#219](https://github.com/suchapalaver/cctp-rs/issues/219)).
+
 ### Documentation
 
 - Withdraw the EURC approval and burn example. EURC requires Circle's

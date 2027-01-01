@@ -7,6 +7,7 @@
 //! This module centralizes all contract address constants for both `MessageTransmitter`
 //! and `TokenMessenger` contracts across mainnet and testnet chains.
 
+use alloy_chains::NamedChain;
 use alloy_primitives::{address, Address};
 
 // Native stablecoin token addresses
@@ -170,6 +171,33 @@ pub const BASE_EURC_ADDRESS: Address = address!("60a3E35Cc302bFA44Cb288Bc5a4F316
 
 /// Base Sepolia native EURC token address.
 pub const BASE_SEPOLIA_EURC_ADDRESS: Address = address!("808456652fdb597867f38412077A9182bf77359F");
+
+// Identify EURC even on networks without SDK route metadata. These addresses
+// are for rejecting the wrong spender, never for enabling a new route.
+pub(crate) fn known_eurc_address(chain: NamedChain) -> Option<Address> {
+    Some(match chain {
+        NamedChain::Mainnet => ETHEREUM_EURC_ADDRESS,
+        NamedChain::Sepolia => ETHEREUM_SEPOLIA_EURC_ADDRESS,
+        NamedChain::Base => BASE_EURC_ADDRESS,
+        NamedChain::BaseSepolia => BASE_SEPOLIA_EURC_ADDRESS,
+        NamedChain::Avalanche => address!("c891eb4cbdeff6e073e859e987815ed1505c2acd"),
+        NamedChain::AvalancheFuji => address!("5e44db7996c682e92a960b65ac713a54ad815c6b"),
+        NamedChain::World => address!("1c60ba0a0ed1019e8eb035e6daf4155a5ce2380b"),
+        NamedChain::WorldSepolia => address!("e479eca5740ac65d6e1823bea2f1c08bc14e954f"),
+        NamedChain::Ink => address!("7956db5b0e49d12cf9f1216bbb8f60e2d719a63f"),
+        NamedChain::InkSepolia => address!("14e4ae1e59676865c8c76362e2d13156880315d6"),
+        NamedChain::Arc => address!("bef5f6d51cb62b58e6a8f77868681825c6fe21c1"),
+        NamedChain::ArcTestnet => address!("89b50855aa3be2f677cd6303cec089b5f319d72a"),
+        NamedChain::Cronos => address!("a6de01a2d62c6b5f3525d768f34d276652c554c8"),
+        NamedChain::CronosTestnet => address!("31f7538adb53cf16350e6b0c89d03d91b7d12c46"),
+        NamedChain::Plasma => address!("3ee196e78d4d4248b849b8e1c7f44c5457fafd2c"),
+        NamedChain::PlasmaTestnet => address!("98afa0f93dd993b736399f9074edcebd1985a330"),
+        // Iris sandbox lists this additional EURC deployment on domain 2.
+        // https://iris-api-sandbox.circle.com/v2/cctpx/tokens?tokenid=0x2587821a0ee7daa174b95436b5dab1731cfa1844775b010217d3c0dd02a4eecd
+        NamedChain::OptimismSepolia => address!("a50ecd01f4ae5f83fb3ff4122f41eba14cb24e32"),
+        _ => return None,
+    })
+}
 
 // MessageTransmitter Addresses
 
