@@ -39,6 +39,16 @@ pub enum FundedV2Error {
     CheckpointBurnLog { tx_hash: TxHash },
     #[error("the destination has not confirmed receipt; check the previous mint before attempting recovery again")]
     CheckpointNotSettled,
+    #[error("could not access the mint attempt journal; no new mint was submitted")]
+    MintJournalUnavailable,
+    #[error("mint submission outcome unknown; check destination history before retrying; no automatic resubmission")]
+    MintSubmissionUnknown,
+    #[error("mint {tx_hash} was submitted but its hash could not be saved; check its receipt before retrying")]
+    MintJournalWrite { tx_hash: TxHash },
+    #[error("mint {tx_hash} is pending or not visible on this RPC; no automatic resubmission")]
+    MintPending { tx_hash: TxHash },
+    #[error("mint {tx_hash} reverted; no automatic resubmission")]
+    MintReverted { tx_hash: TxHash },
     #[error("set TESTNET_PRIVATE_KEY to a valid testnet signing key")]
     InvalidSigningKey,
     #[error("funded examples require the Iris sandbox")]

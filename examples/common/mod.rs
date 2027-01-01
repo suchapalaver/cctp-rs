@@ -5,9 +5,12 @@
 //! Shared preflight and settlement checks for the two opt-in testnet examples.
 
 pub mod funded_v2;
+mod mint_attempt;
 mod restart;
+#[cfg(test)]
+mod restart_process;
 
-use std::{env, process::ExitCode, time::Duration};
+use std::{env, ffi::OsString, process::ExitCode, time::Duration};
 
 use alloy_chains::NamedChain;
 use alloy_network::EthereumWallet;
@@ -30,8 +33,45 @@ const FAST_FEE_BUFFER_PERCENT: u32 = 20;
 // Five minutes of scheduled sleeps plus one minute for all destination reads.
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(360);
 
+pub(crate) enum IrisEndpoint {
+    Sandbox,
+    #[cfg(test)]
+    Loopback(Url),
+}
+
+impl IrisEndpoint {
+    fn override_url(&self) -> Option<Url> {
+        match self {
+            Self::Sandbox => None,
+            #[cfg(test)]
+            Self::Loopback(url) => Some(url.clone()),
+        }
+    }
+
+    fn check(&self, url: &Url) -> Result<(), FundedV2Error> {
+        let allowed = match self {
+            Self::Sandbox => url.host_str() == Some("iris-api-sandbox.circle.com"),
+            #[cfg(test)]
+            Self::Loopback(expected) => url == expected,
+        };
+        if !allowed {
+            return Err(FundedV2Error::UnexpectedIrisHost);
+        }
+        Ok(())
+    }
+}
+
 pub async fn run(finality: FinalityThreshold) -> ExitCode {
-    match validate(finality).await {
+    dotenvy::dotenv().ok();
+    run_cli(finality, env::args_os().skip(1), IrisEndpoint::Sandbox).await
+}
+
+pub(crate) async fn run_cli(
+    finality: FinalityThreshold,
+    args: impl Iterator<Item = OsString>,
+    iris: IrisEndpoint,
+) -> ExitCode {
+    match validate(finality, args, &iris).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Provider errors may contain credential-bearing URLs or raw RPC payloads.
@@ -49,10 +89,12 @@ pub async fn run(finality: FinalityThreshold) -> ExitCode {
     }
 }
 
-async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
-    dotenvy::dotenv().ok();
-
-    let phase = Phase::parse()?;
+async fn validate(
+    finality: FinalityThreshold,
+    args: impl Iterator<Item = OsString>,
+    iris: &IrisEndpoint,
+) -> Result<(), FundedV2Error> {
+    let phase = Phase::parse(args)?;
     let authorized = env::var("EXECUTE_TRANSFER").as_deref() == Ok("true");
     if matches!(phase, Phase::BurnOnly(_) | Phase::Resume(_)) && !authorized {
         return Err(FundedV2Error::PhaseNotAuthorized);
@@ -71,10 +113,10 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
     println!("{finality} from {source_chain} to {destination_chain}");
     match &phase {
         Phase::Resume(path) => {
-            return restart::recover(&route, path, polling, RecoveryMode::Resume).await
+            return restart::recover(&route, path, polling, RecoveryMode::Resume, iris).await
         }
         Phase::Verify(path) => {
-            return restart::recover(&route, path, polling, RecoveryMode::Verify).await
+            return restart::recover(&route, path, polling, RecoveryMode::Verify, iris).await
         }
         Phase::Full | Phase::BurnOnly(_) => (),
     }
@@ -110,12 +152,11 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
             .destination_provider(destination.clone())
             .recipient(owner)
             .transfer_mode(mode)
+            .maybe_api_url_override(iris.override_url())
             .build()
     };
     let standard = bridge_for(TransferMode::Standard);
-    if standard.api_url().host_str() != Some("iris-api-sandbox.circle.com") {
-        return Err(FundedV2Error::UnexpectedIrisHost);
-    }
+    iris.check(&standard.api_url())?;
     println!(
         "Domains: {} to {}",
         source_chain.cctp_v2_domain_id()?.as_u32(),

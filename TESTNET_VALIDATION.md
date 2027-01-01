@@ -78,13 +78,21 @@ confirmation and does not contact Iris or mint. Both recovery phases read the
 source receipt, require a single `MessageSent` from the V2 transmitter, and
 use its exact receipt-log position. Neither phase approves or burns.
 
-If `resume` returned a mint hash but timed out waiting for settlement, check
-that mint or retry `verify` later. Do not rerun `burn-only` or blindly rerun
-`resume` while the first mint is pending. If the checkpoint is empty or a burn
-submission failed ambiguously, inspect the source wallet and transaction history
-before taking any action. A successful replay prints `AlreadyRelayed` and `PASSED`.
-A live run can pass even if a third party relays the message first; that does not
-verify that this wallet signed a destination mint.
+Before attempting a mint, `resume` creates a journal next to the checkpoint
+(`burn.json.mint` for `burn.json`). It records the returned mint hash against
+the burn and canonical nonce. Keep both files at the same paths for retries.
+If the exact nonce is already used, recovery reports `AlreadyRelayed` and
+`PASSED`. Otherwise `resume` checks the recorded transaction and does not
+resubmit while it is pending, missing from the RPC, or reverted. An incomplete
+journal means submission may have happened; inspect the destination wallet's
+transaction history before retrying. Do not delete the journal to force a retry.
+This guard covers attempts made by this example with its journal intact; it
+does not track mints submitted by older versions or other callers.
+
+If the burn checkpoint is empty or the burn submission failed ambiguously,
+inspect the source wallet and transaction history before taking any action.
+Do not repeat the burn. A live run can pass if a third party relays first;
+that does not verify that this wallet signed a destination mint.
 
 ## Interpret the result
 

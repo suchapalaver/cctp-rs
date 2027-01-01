@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
-    env,
+    ffi::OsString,
     fs::File,
     io::Write,
     path::{Path, PathBuf},
@@ -11,12 +11,16 @@ use std::{
 
 use alloy_network::EthereumWallet;
 use alloy_primitives::{keccak256, Address, TxHash};
+use alloy_provider::Provider;
 use alloy_rpc_types::TransactionReceipt;
-use cctp_rs::{CctpV2, CctpV2Bridge, MintResult, PollingConfig, V2BurnSelector};
+use cctp_rs::{
+    CctpError, CctpV2, CctpV2Bridge, MintResult, ParsedV2Message, PollingConfig, V2BurnSelector,
+};
 use serde::{Deserialize, Serialize};
 
 use super::funded_v2::{tx_url, FundedV2Error, FundedV2Route};
-use super::{confirm_destination, confirm_source, connect_route, read_signer};
+use super::mint_attempt::MintJournal;
+use super::{confirm_destination, confirm_source, connect_route, read_signer, IrisEndpoint};
 
 pub(super) enum Phase {
     Full,
@@ -26,8 +30,7 @@ pub(super) enum Phase {
 }
 
 impl Phase {
-    pub(super) fn parse() -> Result<Self, FundedV2Error> {
-        let mut args = env::args_os().skip(1);
+    pub(super) fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, FundedV2Error> {
         let Some(command) = args.next() else {
             return Ok(Self::Full);
         };
@@ -88,6 +91,7 @@ pub(super) async fn recover(
     path: &Path,
     polling: PollingConfig,
     mode: RecoveryMode,
+    iris: &IrisEndpoint,
 ) -> Result<(), FundedV2Error> {
     let input = File::open(path).map_err(|_| FundedV2Error::CheckpointRead)?;
     let saved: BurnCheckpoint = serde_json::from_reader(std::io::BufReader::new(input))
@@ -111,40 +115,64 @@ pub(super) async fn recover(
     let [source, destination] = connect_route(route, saved.owner, wallet).await?;
     let bridge = CctpV2Bridge::from_route(route.route)
         .source_provider(source.clone())
-        .destination_provider(destination)
+        .destination_provider(destination.clone())
         .recipient(saved.owner)
+        .maybe_api_url_override(iris.override_url())
         .build();
-    if bridge.api_url().host_str() != Some("iris-api-sandbox.circle.com") {
-        return Err(FundedV2Error::UnexpectedIrisHost);
-    }
+    iris.check(&bridge.api_url())?;
     let receipt = confirm_source(&source, saved.burn).await?;
     let transmitter = source_chain.message_transmitter_v2_address()?;
     let selector = receipt_selector(&receipt, transmitter, saved.burn)?;
     println!("Recovering burn {} ({selector:?})", saved.burn);
-    let verify = matches!(mode, RecoveryMode::Verify);
-    if verify {
-        let (message, _) = bridge
-            .get_burn_attestation(saved.burn, selector, polling)
-            .await?;
-        if !bridge.is_message_received(&message).await? {
-            return Err(FundedV2Error::CheckpointNotSettled);
-        }
-    }
-    match bridge
-        .resume_burn(saved.burn, selector, polling, saved.owner)
-        .await?
-    {
-        MintResult::AlreadyRelayed => {
-            println!("AlreadyRelayed: destination reports the exact nonce as used")
-        }
-        MintResult::Minted(tx) if !verify => {
-            println!("Mint submitted: {tx} ({})", tx_url(destination_chain, tx));
-            let (message, _) = bridge
-                .get_burn_attestation(saved.burn, selector, polling)
-                .await?;
+    let (message, attestation) = bridge
+        .get_burn_attestation(saved.burn, selector, polling)
+        .await?;
+    if bridge.is_message_received(&message).await? {
+        println!("AlreadyRelayed: destination reports the exact nonce as used");
+    } else if matches!(mode, RecoveryMode::Verify) {
+        return Err(FundedV2Error::CheckpointNotSettled);
+    } else {
+        let journal = MintJournal::for_checkpoint(path);
+        let nonce = ParsedV2Message::parse(&message)
+            .map_err(CctpError::from)?
+            .header()
+            .nonce();
+        if let Some(tx_hash) = journal.submitted(saved.burn, nonce)? {
+            println!(
+                "Checking recorded mint: {tx_hash} ({})",
+                tx_url(destination_chain, tx_hash)
+            );
+            let receipt = destination
+                .get_transaction_receipt(tx_hash)
+                .await
+                .map_err(CctpError::from)?
+                .ok_or(FundedV2Error::MintPending { tx_hash })?;
+            if receipt.transaction_hash != tx_hash {
+                return Err(FundedV2Error::MintSubmissionUnknown);
+            }
+            if !receipt.status() {
+                return Err(FundedV2Error::MintReverted { tx_hash });
+            }
             confirm_destination(&bridge, &message).await?;
+        } else {
+            // Resolve the attestation before arming the journal. After this point, an error
+            // or crash might hide a broadcast, so the marker must never trigger a resend.
+            let attempt = journal.begin()?;
+            match bridge
+                .mint_if_needed(message.clone(), attestation, saved.owner)
+                .await
+                .map_err(|_| FundedV2Error::MintSubmissionUnknown)?
+            {
+                MintResult::AlreadyRelayed => {
+                    println!("AlreadyRelayed: destination reports the exact nonce as used")
+                }
+                MintResult::Minted(tx) => {
+                    MintJournal::record(attempt, saved.burn, nonce, tx)?;
+                    println!("Mint submitted: {tx} ({})", tx_url(destination_chain, tx));
+                    confirm_destination(&bridge, &message).await?;
+                }
+            }
         }
-        MintResult::Minted(_) => return Err(FundedV2Error::CheckpointNotSettled),
     }
     println!(
         "PASSED: {destination_chain} reports receipt for burn {}.",
