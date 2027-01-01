@@ -319,8 +319,10 @@ Recovery never approves tokens or submits another burn. `AlreadyRelayed`
 means the destination reports the exact nonce as used. `Minted(tx_hash)` only
 means the mint was submitted. Persist that hash and track its receipt:
 restarting while a mint is still pending can submit another destination
-transaction, although CCTP permits only one successful mint per nonce. For
-Circle Forwarding Service or another relayer-managed transfer, use
+transaction, although CCTP permits only one successful mint per nonce. The
+[opt-in testnet example](TESTNET_VALIDATION.md#verify-restart-recovery-in-separate-processes)
+shows how to guard retries with a local mint journal; the SDK does not persist
+that state for you. For Circle Forwarding Service or another relayer-managed transfer, use
 `get_burn_attestation` followed by `wait_for_receive` instead of self-relaying.
 
 ### Fast Transfer Fees (V2)

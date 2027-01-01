@@ -5,15 +5,32 @@
 //! Shared preflight and settlement checks for the two opt-in testnet examples.
 
 pub mod funded_v2;
+mod mint_attempt;
 mod restart;
+mod restart_policy;
+#[cfg(test)]
+mod restart_process;
+#[cfg(test)]
+mod test_dir;
 
-use std::{env, process::ExitCode, time::Duration};
+use std::{
+    env,
+    ffi::OsString,
+    fs::File,
+    io::{self, Write},
+    process::ExitCode,
+    time::Duration,
+};
 
 use alloy_chains::NamedChain;
+use alloy_eips::eip2718::Encodable2718;
 use alloy_network::EthereumWallet;
 use alloy_primitives::{Address, TxHash, U256};
-use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
-use alloy_rpc_types::TransactionReceipt;
+use alloy_provider::{
+    fillers::{FillProvider, TxFiller},
+    PendingTransactionBuilder, Provider, ProviderBuilder,
+};
+use alloy_rpc_types::{TransactionReceipt, TransactionRequest};
 use alloy_signer_local::PrivateKeySigner;
 use cctp_rs::{
     AttestationBytes, CctpError, CctpV2, CctpV2Bridge, Erc20Contract, FinalityThreshold,
@@ -23,15 +40,54 @@ use funded_v2::{
     format_eth_balance, format_usdc_balance, redacted_rpc_url, tx_url, FundedV2Error,
     FundedV2Route, DEFAULT_TRANSFER_AMOUNT, MIN_NATIVE_BALANCE_WEI,
 };
-use restart::{Phase, RecoveryMode};
+use restart::Phase;
+use restart_policy::RecoveryMode;
+use serde::Serialize;
 use url::Url;
 
 const FAST_FEE_BUFFER_PERCENT: u32 = 20;
 // Five minutes of scheduled sleeps plus one minute for all destination reads.
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(360);
 
+pub(crate) enum IrisEndpoint {
+    Sandbox,
+    #[cfg(test)]
+    Loopback(Url),
+}
+
+impl IrisEndpoint {
+    fn override_url(&self) -> Option<Url> {
+        match self {
+            Self::Sandbox => None,
+            #[cfg(test)]
+            Self::Loopback(url) => Some(url.clone()),
+        }
+    }
+
+    fn check(&self, url: &Url) -> Result<(), FundedV2Error> {
+        let allowed = match self {
+            Self::Sandbox => url.host_str() == Some("iris-api-sandbox.circle.com"),
+            #[cfg(test)]
+            Self::Loopback(expected) => url == expected,
+        };
+        if !allowed {
+            return Err(FundedV2Error::UnexpectedIrisHost);
+        }
+        Ok(())
+    }
+}
+
 pub async fn run(finality: FinalityThreshold) -> ExitCode {
-    match validate(finality).await {
+    dotenvy::dotenv().ok();
+    run_cli(finality, env::args_os().skip(1), IrisEndpoint::Sandbox).await
+}
+
+pub(crate) async fn run_cli(
+    finality: FinalityThreshold,
+    args: impl Iterator<Item = OsString>,
+    iris: IrisEndpoint,
+) -> ExitCode {
+    match validate(finality, args, &iris).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             // Provider errors may contain credential-bearing URLs or raw RPC payloads.
@@ -49,10 +105,12 @@ pub async fn run(finality: FinalityThreshold) -> ExitCode {
     }
 }
 
-async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
-    dotenvy::dotenv().ok();
-
-    let phase = Phase::parse()?;
+async fn validate(
+    finality: FinalityThreshold,
+    args: impl Iterator<Item = OsString>,
+    iris: &IrisEndpoint,
+) -> Result<(), FundedV2Error> {
+    let phase = Phase::parse(args)?;
     let authorized = env::var("EXECUTE_TRANSFER").as_deref() == Ok("true");
     if matches!(phase, Phase::BurnOnly(_) | Phase::Resume(_)) && !authorized {
         return Err(FundedV2Error::PhaseNotAuthorized);
@@ -71,10 +129,10 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
     println!("{finality} from {source_chain} to {destination_chain}");
     match &phase {
         Phase::Resume(path) => {
-            return restart::recover(&route, path, polling, RecoveryMode::Resume).await
+            return restart::recover(&route, path, polling, RecoveryMode::Resume, iris).await
         }
         Phase::Verify(path) => {
-            return restart::recover(&route, path, polling, RecoveryMode::Verify).await
+            return restart::recover(&route, path, polling, RecoveryMode::Verify, iris).await
         }
         Phase::Full | Phase::BurnOnly(_) => (),
     }
@@ -110,12 +168,11 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
             .destination_provider(destination.clone())
             .recipient(owner)
             .transfer_mode(mode)
+            .maybe_api_url_override(iris.override_url())
             .build()
     };
     let standard = bridge_for(TransferMode::Standard);
-    if standard.api_url().host_str() != Some("iris-api-sandbox.circle.com") {
-        return Err(FundedV2Error::UnexpectedIrisHost);
-    }
+    iris.check(&standard.api_url())?;
     println!(
         "Domains: {} to {}",
         source_chain.cctp_v2_domain_id()?.as_u32(),
@@ -194,6 +251,12 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
     Ok(())
 }
 
+fn sync_json_record(mut file: File, record: &impl Serialize) -> io::Result<()> {
+    serde_json::to_writer(&mut file, record)?;
+    file.write_all(b"\n")?;
+    file.sync_all()
+}
+
 fn read_signer() -> Result<PrivateKeySigner, FundedV2Error> {
     env::var("TESTNET_PRIVATE_KEY")
         .map_err(|_| FundedV2Error::InvalidSigningKey)?
@@ -205,7 +268,7 @@ async fn connect_route(
     route: &FundedV2Route,
     owner: Address,
     wallet: EthereumWallet,
-) -> Result<[impl Provider + Clone; 2], FundedV2Error> {
+) -> Result<[impl TestnetProvider; 2], FundedV2Error> {
     println!("Sender and recipient: {owner}");
     println!("Source RPC: {}", redacted_rpc_url(&route.source_rpc_url));
     println!(
@@ -225,7 +288,39 @@ async fn connect_route(
     Ok([source, destination])
 }
 
-fn provider(chain: NamedChain, url: &Url, wallet: EthereumWallet) -> impl Provider + Clone {
+struct PreparedTransaction {
+    bytes: Vec<u8>,
+    hash: TxHash,
+}
+
+trait TestnetProvider: Provider + Clone {
+    async fn prepare_signed(
+        &self,
+        request: TransactionRequest,
+    ) -> Result<PreparedTransaction, FundedV2Error>;
+}
+
+impl<F: TxFiller, P: Provider + Clone> TestnetProvider for FillProvider<F, P> {
+    async fn prepare_signed(
+        &self,
+        request: TransactionRequest,
+    ) -> Result<PreparedTransaction, FundedV2Error> {
+        // Run Alloy's normal gas, nonce, chain ID, and wallet fillers without sending.
+        let tx = self
+            .fill(request)
+            .await
+            .map_err(|_| FundedV2Error::MintPreparationFailed)?;
+        let signed = tx
+            .as_envelope()
+            .ok_or(FundedV2Error::MintPreparationFailed)?;
+        Ok(PreparedTransaction {
+            bytes: signed.encoded_2718(),
+            hash: *signed.tx_hash(),
+        })
+    }
+}
+
+fn provider(chain: NamedChain, url: &Url, wallet: EthereumWallet) -> impl TestnetProvider {
     // Pin the signing domain even if an endpoint changes after preflight.
     ProviderBuilder::new()
         .disable_recommended_fillers()
