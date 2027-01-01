@@ -7,19 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- Reject EURC allowance checks, approvals, burns and transfers through
-  `CctpV2Bridge` before RPC. This covers asset helpers and known source-chain
-  EURC addresses. Address lookups remain available. Existing approvals are
-  unchanged ([#219](https://github.com/suchapalaver/cctp-rs/issues/219)).
-
-### Documentation
-
-- Withdraw the EURC approval and burn example. EURC requires Circle's
-  separate non-USDC service. Do not use the USDC messenger for EURC
-  ([#219](https://github.com/suchapalaver/cctp-rs/issues/219)).
-
 ### Changed
 
 - [Circle retired V1 EVM burns](https://developers.circle.com/cctp/migration-from-v1-to-v2).
@@ -32,6 +19,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - V1 `TokenMessengerContract::deposit_for_burn_call_builder` and
   `deposit_for_burn_transaction` still encode requests for compatibility.
   Avoid submitting them to retired contracts.
+
+## [9.1.1] - 2027-01-01
+
+### Security
+
+- `CctpV2Bridge` now rejects EURC allowance checks, approvals, burns and
+  transfers before RPC, including known source-chain EURC addresses.
+  Metadata lookups remain available. Direct contract calls and unknown
+  token addresses remain outside this check. **Review existing EURC
+  allowances on the source chain.** Upgrading cannot revoke approvals.
+  See the [safety notice](https://github.com/suchapalaver/cctp-rs/issues/235).
+- The separate [Alloy dependency advisory](https://github.com/suchapalaver/cctp-rs/issues/96)
+  remains unresolved.
 
 ## [9.1.0] - 2026-12-31
 

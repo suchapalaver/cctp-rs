@@ -14,7 +14,8 @@ Do not move funds to demonstrate a problem.
 ## EURC safety notice
 
 [Read the guidance for 7.2.0 through 9.1.0](https://github.com/suchapalaver/cctp-rs/issues/235).
-Stop EURC execution. Review any source-chain allowance granted to the USDC
+Stop EURC execution and [upgrade to 9.1.1](https://github.com/suchapalaver/cctp-rs/security/advisories/GHSA-vrc2-5pwr-2735).
+Review any source-chain allowance granted to the USDC
 messenger. A failed burn can leave a successful approval in place. Upgrading
 the library cannot revoke an allowance. The notice tracks affected releases
 and corrective packages. Check the resolved version in your lockfile.

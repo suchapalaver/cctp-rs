@@ -179,14 +179,16 @@ requires approval of the source token's `TokenManager` and execution through
 `CrossChainTokenService`. This SDK uses `TokenMessengerV2` for USDC. Do not
 pass an EURC address to the raw wrappers or use a USDC allowance check to
 decide whether EURC can be transferred. An approval transaction may succeed
-even if the subsequent transfer cannot. In 9.1.0, even the asset-aware helpers
-can submit requests to the USDC messenger when given EURC.
+even if the subsequent transfer cannot. Versions 7.2.0 through 9.1.0
+can submit requests to the USDC messenger even through asset-aware helpers.
 
-In this checkout, `CctpV2Bridge` rejects EURC before RPC in its
-allowance, approval, burn and transfer helpers. This includes raw addresses
-recognized as EURC on the source chain. The list is static. Unknown addresses
+In [9.1.1](https://crates.io/crates/cctp-rs/9.1.1), `CctpV2Bridge` rejects
+EURC before RPC in its allowance, approval, burn and transfer helpers.
+This includes raw addresses recognized as EURC on the source chain.
+The list is static. Unknown addresses
 and direct contract calls remain the caller's responsibility. Existing EURC
-address lookups still work. The guard does not revoke previous approvals.
+address lookups still work. Use a trusted wallet to inspect or revoke existing
+EURC allowances. The bridge also blocks zero-value EURC approvals.
 
 The USDC fee and Fast Transfer allowance helpers do not implement the
 non-USDC quote and allowance APIs. Supplying a custom `maxFee` cannot change
