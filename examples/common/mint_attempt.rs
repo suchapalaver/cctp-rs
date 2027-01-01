@@ -11,7 +11,7 @@ use std::{
 use alloy_primitives::{TxHash, B256};
 use serde::{Deserialize, Serialize};
 
-use super::{funded_v2::FundedV2Error, sync_json_record};
+use super::{funded_v2::FundedV2Error, sync_json_record, sync_record_dir};
 
 pub(super) struct MintJournal {
     path: PathBuf,
@@ -63,22 +63,36 @@ impl MintJournal {
         }
     }
 
+    fn open(&self) -> Result<Option<File>, FundedV2Error> {
+        match File::open(&self.path) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => Err(FundedV2Error::MintJournalUnavailable),
+        }
+    }
+
+    fn matches(&self, record: &SubmittedMint) -> bool {
+        (record.burn, record.nonce) == (self.burn, self.nonce)
+    }
+
+    pub(super) fn check_evidence_identity(&self) -> Result<(), FundedV2Error> {
+        if self
+            .open()?
+            .and_then(SubmittedMint::read)
+            .is_some_and(|record| !self.matches(&record))
+        {
+            return Err(FundedV2Error::ReceiptEvidenceMismatch);
+        }
+        Ok(())
+    }
+
     pub(super) fn inspect(&self) -> Result<JournalState, FundedV2Error> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(JournalState::Absent),
-            Err(_) => return Err(FundedV2Error::MintJournalUnavailable),
+        let Some(file) = self.open()? else {
+            return Ok(JournalState::Absent);
         };
         // An empty or incomplete marker is evidence of an attempt, not permission to resend.
-        let record: serde_json::Result<SubmittedMint> =
-            serde_json::from_reader(io::BufReader::new(file));
-        Ok(match record {
-            Ok(record)
-                if (record.burn, record.nonce) == (self.burn, self.nonce)
-                    && !record.mint.is_zero() =>
-            {
-                JournalState::Recorded(record.mint)
-            }
+        Ok(match SubmittedMint::read(file) {
+            Some(record) if self.matches(&record) => JournalState::Recorded(record.mint),
             _ => JournalState::Unknown,
         })
     }
@@ -94,18 +108,7 @@ impl MintJournal {
         })?;
         file.sync_all()
             .map_err(|_| FundedV2Error::MintJournalUnavailable)?;
-        // On Unix, sync the directory entry too before handing the marker to the submitter.
-        #[cfg(unix)]
-        {
-            let dir = self
-                .path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(Path::new("."));
-            File::open(dir)
-                .and_then(|dir| dir.sync_all())
-                .map_err(|_| FundedV2Error::MintJournalUnavailable)?;
-        }
+        sync_record_dir(&self.path).map_err(|_| FundedV2Error::MintJournalUnavailable)?;
         Ok(ArmedMint {
             file,
             burn: self.burn,
@@ -114,10 +117,17 @@ impl MintJournal {
     }
 }
 
+impl SubmittedMint {
+    fn read(file: File) -> Option<Self> {
+        let record: Self = serde_json::from_reader(io::BufReader::new(file)).ok()?;
+        (!record.nonce.is_zero() && !record.mint.is_zero()).then_some(record)
+    }
+}
+
 impl ArmedMint {
     pub(super) fn record(self, mint: TxHash) -> Result<(), FundedV2Error> {
         let Self { file, burn, nonce } = self;
-        sync_json_record(file, &SubmittedMint { burn, nonce, mint })
+        sync_json_record(&file, &SubmittedMint { burn, nonce, mint })
             .map_err(|_| FundedV2Error::MintJournalWrite { tx_hash: mint })
     }
 }
@@ -125,7 +135,6 @@ impl ArmedMint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::test_dir::TestDir;
     use std::{fs, sync::Barrier, thread};
 
     const BURN: TxHash = TxHash::repeat_byte(1);
@@ -134,7 +143,7 @@ mod tests {
 
     #[test]
     fn missing_marker_is_distinct_from_an_empty_or_torn_marker() {
-        let dir = TestDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let checkpoint = dir.path().join("burn.json");
         let journal = MintJournal::for_checkpoint(&checkpoint, BURN, NONCE);
         assert_eq!(journal.inspect().unwrap(), JournalState::Absent);
@@ -152,7 +161,7 @@ mod tests {
 
     #[test]
     fn only_one_contender_can_claim_the_same_checkpoint() {
-        let dir = TestDir::new();
+        let dir = tempfile::tempdir().unwrap();
         let checkpoint = dir.path().join("burn.json");
         let ready = Barrier::new(2);
         let claim = || {

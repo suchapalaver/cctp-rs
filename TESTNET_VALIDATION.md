@@ -55,10 +55,8 @@ EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation
 ## Verify restart recovery in separate processes
 
 Run the read-only preflight above first. For Ethereum Sepolia → Base Sepolia,
-set `SOURCE_CHAIN=sepolia` and `DESTINATION_CHAIN=base-sepolia`. Keep the same
-route and RPC settings for all phases, and use the same wallet for `burn-only`
-and `resume`. `verify` reads the public wallet address from the checkpoint and
-does not require `TESTNET_PRIVATE_KEY`. Use a fresh checkpoint path:
+set `SOURCE_CHAIN=sepolia` and `DESTINATION_CHAIN=base-sepolia`. Use the same
+route and wallet for `burn-only` and `resume`. Use a fresh checkpoint path:
 
 ```sh
 # 1. Approve if needed, burn 1 testnet USDC, save the burn hash, and exit.
@@ -67,17 +65,44 @@ EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation -- burn-on
 # 2. In a fresh process, recover that exact burn and wait for destination receipt.
 EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation -- resume "$HOME/cctp-sepolia-burn.json"
 
-# 3. Replay recovery without a private key. Expect AlreadyRelayed.
+# 3. Observe the exact nonce using the destination RPC only. Expect AlreadyRelayed.
 EXECUTE_TRANSFER=false cargo run --locked --example testnet_validation -- verify "$HOME/cctp-sepolia-burn.json"
 ```
 
 The checkpoint contains the source/destination chain IDs, public wallet address,
 and original burn hash, not credentials. `burn-only` reserves it before any
 submission and refuses to overwrite it or reuse a path with an existing mint
-journal. It saves the hash before waiting for confirmation and does not
-contact Iris or mint. Both recovery phases read the
-source receipt, require a single `MessageSent` from the V2 transmitter, and
-use its exact receipt-log position. Neither phase approves or burns.
+journal or receipt-evidence file. It saves the hash before waiting for confirmation and does not
+contact Iris or mint. `resume` reads the source receipt, requires a single
+`MessageSent` from the V2 transmitter, and selects its exact Iris attestation.
+Before any possible mint, it saves the validated canonical message and its
+burn/route binding in `burn.json.receipt`. It does not save the attestation or
+private key. This evidence is only for observation; `resume` still selects
+fresh attestation data before deciding whether to submit.
+
+`verify` uses the saved route, the `.receipt` file, and the destination RPC
+settings. It doesn't need a key, a source RPC URL, or Iris, and it doesn't
+write files or submit transactions. Keep the checkpoint and its sidecars
+together and use the same paths. A positive result means the configured
+destination RPC reported the exact nonce as used, not that the transfer was
+finalized or that a particular wallet minted it. Destination-only verification
+cannot detect a later source-chain reorg.
+
+For older checkpoints without a `.receipt` file, record the evidence once
+while the source RPC and Iris are available. This reads the chain without
+signing or sending anything and writes only the local receipt evidence:
+
+```sh
+EXECUTE_TRANSFER=false cargo run --locked --example testnet_validation -- record-evidence "$HOME/cctp-sepolia-burn.json"
+```
+
+If the evidence is corrupt, or the newly attested nonce conflicts with saved
+evidence or a recorded mint, stop and check the original transaction and route
+first. Neither command overwrites a conflicting record. To
+recover from a damaged evidence file, archive only that file and rerun
+`record-evidence` after verifying the burn. Never remove the mint journal to
+force a retry. A checksum detects corruption; these are still trusted local
+files, not proof against a modified filesystem.
 
 `resume` prepares and signs the mint locally and rechecks the destination
 nonce before it creates a journal next to the checkpoint (`burn.json.mint`
@@ -85,15 +110,14 @@ for `burn.json`). A preparation or nonce-read failure before that point
 submits nothing and leaves no new journal, so it can be retried. The journal
 is armed immediately before broadcast and records the returned mint hash
 against the burn and canonical nonce only if it matches the signed transaction.
-Keep both files at the same paths for retries.
+Keep the journal alongside the checkpoint for retries.
 If the exact nonce is already used, recovery reports `AlreadyRelayed` and
 `PASSED`. Otherwise `resume` checks the recorded transaction and does not
 resubmit while it is pending, missing from the RPC, or reverted. An incomplete
 journal means submission may have happened. Keep the journal and inspect the
 wallet's destination transaction history. If the output shows a prepared
 transaction hash, use it as a lookup hint, not proof of broadcast. If the
-mint settles, run `verify`
-with the original checkpoint. If you cannot establish what happened, stop:
+mint settles, run `verify` with the original checkpoint. If you cannot establish what happened, stop:
 absence from one RPC is not proof that the mint was never broadcast. Do not
 delete the journal to force a retry. This guard covers attempts made by this
 example with its journal intact; it does not track mints submitted by older

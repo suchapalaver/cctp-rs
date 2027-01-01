@@ -4,20 +4,20 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Shared preflight and settlement checks for the two opt-in testnet examples.
 
+mod checkpoint;
 pub mod funded_v2;
 mod mint_attempt;
 mod restart;
 mod restart_policy;
 #[cfg(test)]
 mod restart_process;
-#[cfg(test)]
-mod test_dir;
 
 use std::{
     env,
     ffi::OsString,
     fs::File,
     io::{self, Write},
+    path::Path,
     process::ExitCode,
     time::Duration,
 };
@@ -41,7 +41,6 @@ use funded_v2::{
     FundedV2Route, DEFAULT_TRANSFER_AMOUNT, MIN_NATIVE_BALANCE_WEI,
 };
 use restart::Phase;
-use restart_policy::RecoveryMode;
 use serde::Serialize;
 use url::Url;
 
@@ -111,26 +110,24 @@ async fn validate(
     if matches!(phase, Phase::BurnOnly(_) | Phase::Resume(_)) && !authorized {
         return Err(FundedV2Error::PhaseNotAuthorized);
     }
+    let polling = match finality {
+        FinalityThreshold::Standard => PollingConfig::default(),
+        FinalityThreshold::Fast => PollingConfig::fast_transfer(),
+    };
+    match &phase {
+        Phase::Verify(path) => return restart::verify(path).await,
+        Phase::RecordEvidence(path) => return restart::record_evidence(path, polling, iris).await,
+        Phase::Full | Phase::BurnOnly(_) | Phase::Resume(_) => (),
+    }
     let route = FundedV2Route::from_env()?;
     let source_chain = route.source_chain();
     let destination_chain = route.destination_chain();
     if finality == FinalityThreshold::Fast && !source_chain.supports_fast_transfer()? {
         return Err(CctpError::FastTransferUnsupported { source_chain }.into());
     }
-
-    let polling = match finality {
-        FinalityThreshold::Standard => PollingConfig::default(),
-        FinalityThreshold::Fast => PollingConfig::fast_transfer(),
-    };
     println!("{finality} from {source_chain} to {destination_chain}");
-    match &phase {
-        Phase::Resume(path) => {
-            return restart::recover(&route, path, polling, RecoveryMode::Resume, iris).await
-        }
-        Phase::Verify(path) => {
-            return restart::recover(&route, path, polling, RecoveryMode::Verify, iris).await
-        }
-        Phase::Full | Phase::BurnOnly(_) => (),
+    if let Phase::Resume(path) = &phase {
+        return restart::recover(&route, path, polling, iris).await;
     }
 
     let signer = read_signer()?;
@@ -194,7 +191,7 @@ async fn validate(
     }
     // Reserve the checkpoint before any approval or burn; refuse to overwrite it.
     let checkpoint = if let Phase::BurnOnly(path) = phase {
-        Some(restart::reserve_checkpoint(&path)?)
+        Some(checkpoint::reserve(&path)?)
     } else {
         None
     };
@@ -227,7 +224,7 @@ async fn validate(
     println!("Burn submitted: {burn} ({})", tx_url(source_chain, burn));
     let burn_only = checkpoint.is_some();
     if let Some(file) = checkpoint {
-        restart::save_checkpoint(file, &route, owner, burn)?;
+        checkpoint::save(file, &route, owner, burn)?;
     }
     confirm_source(&source, burn).await?;
     if burn_only {
@@ -247,10 +244,25 @@ async fn validate(
     Ok(())
 }
 
-fn sync_json_record(mut file: File, record: &impl Serialize) -> io::Result<()> {
+fn sync_json_record(mut file: &File, record: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer(&mut file, record)?;
     file.write_all(b"\n")?;
     file.sync_all()
+}
+
+fn record_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn sync_record_dir(path: &Path) -> io::Result<()> {
+    // Where directories can be synced, persist the file's directory entry too.
+    #[cfg(unix)]
+    File::open(record_dir(path))?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn read_signer() -> Result<PrivateKeySigner, FundedV2Error> {

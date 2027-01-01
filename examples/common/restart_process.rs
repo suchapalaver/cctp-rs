@@ -6,7 +6,9 @@
 //! The Iris override exists only in test builds; no funded endpoints or keys are used.
 
 use std::{
+    collections::BTreeMap,
     env, fs,
+    path::{Path, PathBuf},
     process::{Child, Command, ExitCode, Output, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
@@ -30,7 +32,7 @@ use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
 };
 
-use super::{funded_v2::FundedV2Error, report_result, test_dir::TestDir, validate, IrisEndpoint};
+use super::{funded_v2::FundedV2Error, report_result, validate, IrisEndpoint};
 
 include!("../../tests/fixtures/attested_v2.rs");
 
@@ -60,6 +62,10 @@ enum Outcome {
     PreparationFailed,
     ContractFailed,
     JournalExists,
+    EvidenceExists,
+    EvidenceMissing,
+    EvidenceInvalid,
+    EvidenceMismatch,
     OtherError,
 }
 
@@ -74,6 +80,10 @@ impl From<&Result<(), FundedV2Error>> for Outcome {
             Err(FundedV2Error::MintPreparationFailed) => Self::PreparationFailed,
             Err(FundedV2Error::Cctp(CctpError::Contract(_))) => Self::ContractFailed,
             Err(FundedV2Error::CheckpointMintJournalExists) => Self::JournalExists,
+            Err(FundedV2Error::CheckpointReceiptEvidenceExists) => Self::EvidenceExists,
+            Err(FundedV2Error::ReceiptEvidenceMissing) => Self::EvidenceMissing,
+            Err(FundedV2Error::ReceiptEvidenceInvalid) => Self::EvidenceInvalid,
+            Err(FundedV2Error::ReceiptEvidenceMismatch) => Self::EvidenceMismatch,
             Err(_) => Self::OtherError,
         }
     }
@@ -96,7 +106,9 @@ async fn run_cli_child() {
         assert_eq!(url.host_str(), Some("127.0.0.1"));
         url
     };
-    let _ = loopback_url("SOURCE_RPC_URL");
+    if env::var_os("SOURCE_RPC_URL").is_some() {
+        let _ = loopback_url("SOURCE_RPC_URL");
+    }
     let _ = loopback_url("DESTINATION_RPC_URL");
     let iris = loopback_url("CCTP_TEST_IRIS");
     let args = [command, "burn.json".into()];
@@ -126,7 +138,7 @@ enum MintReply {
 }
 
 struct Fixture {
-    home: TestDir,
+    home: tempfile::TempDir,
     source: MockServer,
     dest: MockServer,
     iris: MockServer,
@@ -135,13 +147,14 @@ struct Fixture {
     nonce_reads: Arc<AtomicUsize>,
     positive_nonce_reads: Arc<AtomicUsize>,
     fail_nonce_read: Arc<AtomicUsize>,
+    invalid_nonce_status: Arc<AtomicBool>,
     fail_estimate: Arc<AtomicBool>,
     received_mint: Arc<Mutex<Option<TxHash>>>,
 }
 
 impl Fixture {
     async fn new(mint_reply: MintReply) -> Self {
-        let home = TestDir::new();
+        let home = tempfile::tempdir().unwrap();
         let (source, dest, iris) = tokio::join!(
             MockServer::start(),
             MockServer::start(),
@@ -172,6 +185,7 @@ impl Fixture {
         let nonce_reads = Arc::new(AtomicUsize::new(0));
         let positive_nonce_reads = Arc::new(AtomicUsize::new(0));
         let fail_nonce_read = Arc::new(AtomicUsize::new(0));
+        let invalid_nonce_status = Arc::new(AtomicBool::new(false));
         let fail_estimate = Arc::new(AtomicBool::new(false));
         let received_mint = Arc::new(Mutex::new(None));
         let journal = home.path().join("burn.json.mint");
@@ -183,6 +197,7 @@ impl Fixture {
             let nonce_reads = nonce_reads.clone();
             let positive_nonce_reads = positive_nonce_reads.clone();
             let fail_nonce_read = fail_nonce_read.clone();
+            let invalid_nonce_status = invalid_nonce_status.clone();
             let fail_estimate = fail_estimate.clone();
             let received_mint = received_mint.clone();
             Mock::given(method("POST")).and(path("/")).respond_with(move |request: &Request| {
@@ -218,10 +233,11 @@ impl Fixture {
                             if read == fail_nonce_read.load(Ordering::Relaxed) {
                                 return rpc_error("temporary nonce read failure");
                             }
-                            if used {
+                            let status = if invalid_nonce_status.load(Ordering::Relaxed) { 2 } else { u8::from(used) };
+                            if status == 1 {
                                 positive_nonce_reads.fetch_add(1, Ordering::Relaxed);
                             }
-                            json!(format!("0x{:064x}", u8::from(used)))
+                            json!(format!("0x{status:064x}"))
                         } else {
                             assert!(matches!(input.as_str().unwrap().get(..10), Some("0x70a08231" | "0xdd62ed3e")));
                             json!(format!("0x{:064x}", 1_000_000_u64))
@@ -292,13 +308,16 @@ impl Fixture {
             nonce_reads,
             positive_nonce_reads,
             fail_nonce_read,
+            invalid_nonce_status,
             fail_estimate,
             received_mint,
         }
     }
 
-    fn spawn(&self, phase: &str) -> Child {
-        Command::new(env::current_exe().unwrap())
+    fn command(&self, phase: &str) -> Command {
+        let mut command = Command::new(env::current_exe().unwrap());
+        let writes = matches!(phase, "burn-only" | "resume");
+        command
             .args([
                 "--ignored",
                 "--exact",
@@ -308,14 +327,8 @@ impl Fixture {
             .env_clear()
             .env("CCTP_TEST_COMMAND", phase)
             .env("CCTP_TEST_IRIS", self.iris.uri())
-            .env(
-                "TESTNET_PRIVATE_KEY",
-                if phase == "verify" { "" } else { KEY },
-            )
-            .env(
-                "EXECUTE_TRANSFER",
-                if phase == "verify" { "false" } else { "true" },
-            )
+            .env("TESTNET_PRIVATE_KEY", if writes { KEY } else { "" })
+            .env("EXECUTE_TRANSFER", if writes { "true" } else { "false" })
             .env("SOURCE_CHAIN", "sepolia")
             .env("DESTINATION_CHAIN", "base-sepolia")
             .env("SOURCE_RPC_URL", self.source.uri())
@@ -323,9 +336,33 @@ impl Fixture {
             .current_dir(self.home.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn spawn(&self, phase: &str) -> Child {
+        self.command(phase).spawn().unwrap()
+    }
+
+    fn seed_legacy_mint(&self, nonce: B256) {
+        fs::write(
+            self.home.path().join("burn.json.mint"),
+            serde_json::to_vec(&json!({
+                "burn": BURN, "nonce": nonce, "mint": TxHash::repeat_byte(0x99),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    async fn make_origin_unavailable(&self) {
+        for (verb, server) in [("POST", &self.source), ("GET", &self.iris)] {
+            Mock::given(method(verb))
+                .respond_with(ResponseTemplate::new(503))
+                .with_priority(1)
+                .mount(server)
+                .await;
+        }
     }
 
     async fn run(&self, phase: &str, expected: Outcome) {
@@ -424,14 +461,22 @@ async fn rpc_count(server: &MockServer, matches: impl Fn(&str) -> bool) -> usize
         .count()
 }
 
-async fn expect_exit(mut child: Child, expected: Outcome) {
+async fn collect_child(mut child: Child) -> Output {
     let done = wait_until(|| child.try_wait().unwrap().is_some()).await;
     if !done {
         let _ = child.kill();
     }
     let output = child.wait_with_output().unwrap();
-    let text = output_text(&output);
-    assert!(done, "child timed out: {text}");
+    assert!(done, "child timed out: {}", output_text(&output));
+    output
+}
+
+async fn expect_exit(child: Child, expected: Outcome) {
+    assert_outcome(&collect_child(child).await, expected);
+}
+
+fn assert_outcome(output: &Output, expected: Outcome) {
+    let text = output_text(output);
     assert_eq!(
         output.status.code(),
         Some(i32::from(expected != Outcome::Success)),
@@ -466,6 +511,197 @@ fn output_text(output: &Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+// Compare persisted files without assuming an evidence filename or serialization format.
+fn saved_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(path);
+            } else {
+                files.insert(
+                    path.strip_prefix(root).unwrap().into(),
+                    fs::read(&path).unwrap(),
+                );
+            }
+        }
+    }
+    files
+}
+
+#[rstest::rstest]
+#[case::used(true, Outcome::Success)]
+#[case::unused(false, Outcome::NotSettled)]
+#[tokio::test]
+async fn verify_saved_burn_with_source_and_iris_unavailable(
+    #[case] used: bool,
+    #[case] expected: Outcome,
+) {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture.interrupt_after_hash_saved().await;
+
+    // Leave the unavailable endpoints listening so the test can detect any request to them.
+    fixture.make_origin_unavailable().await;
+    let source_requests = fixture.source.received_requests().await.unwrap().len();
+    let iris_requests = fixture.iris.received_requests().await.unwrap().len();
+    let checkpoint = saved_files(fixture.home.path());
+    fixture.nonce_used.store(used, Ordering::Relaxed);
+    let nonce_reads = fixture.nonce_reads.load(Ordering::Relaxed);
+    let positive_reads = fixture.positive_nonce_reads.load(Ordering::Relaxed);
+
+    // This child has no signing key; the destination mock validates the exact nonce calldata.
+    let output = collect_child(fixture.spawn("verify")).await;
+    let text = output_text(&output);
+    fixture.assert_one_send_per_chain().await;
+    assert_eq!(
+        saved_files(fixture.home.path()),
+        checkpoint,
+        "verification changed persisted files: {text}"
+    );
+    assert_eq!(
+        (
+            fixture.source.received_requests().await.unwrap().len(),
+            fixture.iris.received_requests().await.unwrap().len()
+        ),
+        (source_requests, iris_requests),
+        "verification contacted the source RPC or Iris: {text}",
+    );
+    assert!(
+        fixture.nonce_reads.load(Ordering::Relaxed) > nonce_reads,
+        "verification did not read the destination nonce: {text}"
+    );
+    assert_eq!(
+        fixture.positive_nonce_reads.load(Ordering::Relaxed) > positive_reads,
+        used,
+        "unexpected destination evidence: {text}"
+    );
+    assert_outcome(&output, expected);
+}
+
+#[tokio::test]
+async fn legacy_checkpoint_can_record_evidence_without_a_signer_or_chain_write() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture.seed_legacy_mint(NONCE);
+    let initial = saved_files(fixture.home.path());
+    fixture.run("verify", Outcome::EvidenceMissing).await;
+    assert_eq!(saved_files(fixture.home.path()), initial);
+    let dest_requests = fixture.dest.received_requests().await.unwrap().len();
+    fixture.run("record-evidence", Outcome::Success).await;
+    let mut recorded = saved_files(fixture.home.path());
+    assert!(recorded.remove(Path::new("burn.json.receipt")).is_some());
+    assert_eq!(recorded, initial);
+    assert_eq!(
+        fixture.dest.received_requests().await.unwrap().len(),
+        dest_requests
+    );
+    fixture.assert_sends(1, 0).await;
+
+    fixture.make_origin_unavailable().await;
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+    let child = fixture
+        .command("verify")
+        .env_remove("SOURCE_RPC_URL")
+        .env_remove("SOURCE_CHAIN")
+        .env_remove("DESTINATION_CHAIN")
+        .spawn()
+        .unwrap();
+    expect_exit(child, Outcome::Success).await;
+    assert_eq!(fixture.positive_nonce_reads.load(Ordering::Relaxed), 1);
+    fixture.assert_sends(1, 0).await;
+}
+
+#[tokio::test]
+async fn legacy_mint_nonce_conflict_prevents_saving_receipt_evidence() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture.seed_legacy_mint(B256::repeat_byte(0x88));
+    let before = saved_files(fixture.home.path());
+    // Even a positive read for the freshly selected nonce must not supersede the old attempt.
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+    fixture
+        .run("record-evidence", Outcome::EvidenceMismatch)
+        .await;
+    fixture.run("resume", Outcome::EvidenceMismatch).await;
+    fixture.run("verify", Outcome::EvidenceMissing).await;
+    assert_eq!(saved_files(fixture.home.path()), before);
+    fixture.assert_sends(1, 0).await;
+}
+
+#[rstest::rstest]
+#[case::torn("torn", Outcome::EvidenceInvalid)]
+#[case::bad_checksum("checksum", Outcome::EvidenceInvalid)]
+#[case::placeholder_nonce("placeholder", Outcome::EvidenceInvalid)]
+#[case::wrong_burn("burn", Outcome::EvidenceMismatch)]
+#[case::wrong_route("route", Outcome::EvidenceMismatch)]
+#[tokio::test]
+async fn verify_rejects_invalid_saved_evidence_without_rpc(
+    #[case] corruption: &str,
+    #[case] expected: Outcome,
+) {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture.run("record-evidence", Outcome::Success).await;
+    let path = fixture.home.path().join("burn.json.receipt");
+    if corruption == "torn" {
+        fs::write(&path, b"{\"burn\":").unwrap();
+    } else {
+        let mut evidence: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        match corruption {
+            "burn" => evidence["burn"]["burn"] = json!(TxHash::repeat_byte(0x99)),
+            "checksum" => evidence["message_hash"] = json!(B256::ZERO),
+            "placeholder" | "route" => {
+                let mut message = hex::decode(evidence["message"].as_str().unwrap()).unwrap();
+                if corruption == "placeholder" {
+                    message[12..44].fill(0);
+                } else {
+                    message[8..12].copy_from_slice(&11_u32.to_be_bytes()); // Linea, not Base
+                }
+                evidence["message_hash"] = json!(keccak256(&message));
+                evidence["message"] = json!(hex::encode_prefixed(message));
+            }
+            _ => unreachable!("unknown evidence test case"),
+        }
+        fs::write(&path, serde_json::to_vec(&evidence).unwrap()).unwrap();
+    }
+    fixture.make_origin_unavailable().await;
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+    let checkpoint = saved_files(fixture.home.path());
+    let dest_requests = fixture.dest.received_requests().await.unwrap().len();
+    fixture.run("verify", expected).await;
+    assert_eq!(
+        fixture.dest.received_requests().await.unwrap().len(),
+        dest_requests
+    );
+    assert_eq!(saved_files(fixture.home.path()), checkpoint);
+    fixture.assert_sends(1, 0).await;
+}
+
+#[rstest::rstest]
+#[case::destination_read_error(false)]
+#[case::invalid_nonce_status(true)]
+#[tokio::test]
+async fn verify_fails_closed_when_destination_status_is_unavailable(#[case] invalid_status: bool) {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture.run("record-evidence", Outcome::Success).await;
+    fixture.make_origin_unavailable().await;
+    if invalid_status {
+        fixture.invalid_nonce_status.store(true, Ordering::Relaxed);
+    } else {
+        fixture.fail_nonce_read.store(1, Ordering::Relaxed);
+    }
+    let checkpoint = saved_files(fixture.home.path());
+    fixture.run("verify", Outcome::ContractFailed).await;
+    assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(saved_files(fixture.home.path()), checkpoint);
+    fixture.assert_sends(1, 0).await;
 }
 
 #[tokio::test]
@@ -576,13 +812,16 @@ async fn relayer_winning_during_preparation_does_not_arm_or_send() {
     fixture.assert_sends(1, 0).await;
 }
 
+#[rstest::rstest]
+#[case::mint_journal("burn.json.mint", Outcome::JournalExists)]
+#[case::receipt_evidence("burn.json.receipt", Outcome::EvidenceExists)]
 #[tokio::test]
-async fn orphaned_mint_journal_blocks_a_new_burn() {
+async fn orphaned_sidecar_blocks_a_new_burn(#[case] name: &str, #[case] expected: Outcome) {
     let fixture = Fixture::new(MintReply::Hash).await;
-    let journal = fixture.home.path().join("burn.json.mint");
-    fs::write(&journal, b"old attempt").unwrap();
-    fixture.run("burn-only", Outcome::JournalExists).await;
-    assert_eq!(fs::read(journal).unwrap(), b"old attempt");
+    let sidecar = fixture.home.path().join(name);
+    fs::write(&sidecar, b"old data").unwrap();
+    fixture.run("burn-only", expected).await;
+    assert_eq!(fs::read(sidecar).unwrap(), b"old data");
     assert!(!fixture.home.path().join("burn.json").exists());
     fixture.assert_sends(0, 0).await;
 }
@@ -591,6 +830,7 @@ async fn orphaned_mint_journal_blocks_a_new_burn() {
 async fn verify_unused_nonce_does_not_prepare_or_submit() {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
+    fixture.run("record-evidence", Outcome::Success).await;
     fixture.verify(false).await;
     assert!(!fixture.home.path().join("burn.json.mint").exists());
     assert_eq!(
@@ -614,6 +854,7 @@ async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
         .is_empty());
 
     fixture.run("resume", Outcome::SubmissionUnknown).await;
+    fixture.make_origin_unavailable().await;
     fixture.verify(false).await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
     fixture.verify(true).await;
