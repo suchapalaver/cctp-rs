@@ -56,7 +56,13 @@ EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation
 
 Run the read-only preflight above first. For Ethereum Sepolia → Base Sepolia,
 set `SOURCE_CHAIN=sepolia` and `DESTINATION_CHAIN=base-sepolia`. Use the same
-route and wallet for `burn-only` and `resume`. Use a fresh checkpoint path:
+route and wallet for `burn-only` and `resume`. Use a fresh checkpoint path
+for a new transfer only.
+
+**If `burn-only` fails after it may have submitted the burn, stop.** An empty
+checkpoint or missing reply does not mean no burn happened. Keep the original
+checkpoint and inspect the source wallet's transaction history. Do not burn
+again with the same path or a new one.
 
 ```sh
 # 1. Approve if needed, burn 1 testnet USDC, save the burn hash, and exit.
@@ -128,10 +134,8 @@ delete the journal to force a retry. This guard covers attempts made by this
 example with its journal intact; it does not track mints submitted by older
 versions or other callers.
 
-If the burn checkpoint is empty or the burn submission failed ambiguously,
-inspect the source wallet and transaction history before taking any action.
-Do not repeat the burn. A live run can pass if a third party relays first;
-that does not verify that this wallet signed a destination mint.
+A live run can pass if a third party relays first; that does not verify that
+this wallet signed a destination mint.
 
 ### Reproduce the directory-sync failure without funded endpoints
 

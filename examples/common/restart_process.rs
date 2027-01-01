@@ -61,6 +61,8 @@ enum Outcome {
     SubmissionUnknown,
     PreparationFailed,
     ContractFailed,
+    CheckpointExistsOrUnavailable,
+    CheckpointUnreadable,
     JournalExists,
     JournalUnavailable,
     WrongDestinationNetwork,
@@ -82,6 +84,8 @@ impl From<&Result<(), FundedV2Error>> for Outcome {
             Err(FundedV2Error::MintSubmissionUnknown) => Self::SubmissionUnknown,
             Err(FundedV2Error::MintPreparationFailed) => Self::PreparationFailed,
             Err(FundedV2Error::Cctp(CctpError::Contract(_))) => Self::ContractFailed,
+            Err(FundedV2Error::CheckpointCreate) => Self::CheckpointExistsOrUnavailable,
+            Err(FundedV2Error::CheckpointRead) => Self::CheckpointUnreadable,
             Err(FundedV2Error::CheckpointMintJournalExists) => Self::JournalExists,
             Err(FundedV2Error::MintJournalUnavailable) => Self::JournalUnavailable,
             Err(FundedV2Error::WrongNetwork {
@@ -137,6 +141,27 @@ async fn run_cli_child() {
     std::process::exit(if status == ExitCode::SUCCESS { 0 } else { 1 });
 }
 
+#[derive(Clone, Copy, Debug)]
+enum CliPhase {
+    BurnOnly,
+    Resume,
+    RecordEvidence,
+    Verify,
+}
+
+impl CliPhase {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::BurnOnly => "burn-only",
+            Self::Resume => "resume",
+            Self::RecordEvidence => "record-evidence",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+use CliPhase::{BurnOnly, RecordEvidence, Resume, Verify};
+
 #[derive(Clone, Copy)]
 enum MintReply {
     Hash,
@@ -164,6 +189,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(mint_reply: MintReply) -> Self {
+        Self::with_delayed_burn_reply(mint_reply, None).await
+    }
+
+    async fn with_delayed_burn_reply(
+        mint_reply: MintReply,
+        burn_accepted: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let (source, dest, iris) = tokio::join!(
             MockServer::start(),
@@ -210,6 +242,7 @@ impl Fixture {
             let invalid_nonce_status = invalid_nonce_status.clone();
             let fail_estimate = fail_estimate.clone();
             let received_mint = received_mint.clone();
+            let burn_accepted = burn_accepted.clone();
             Mock::given(method("POST")).and(path("/")).respond_with(move |request: &Request| {
                 let req: Value = request.body_json().unwrap();
                 let rpc_error = |message: &str| ResponseTemplate::new(200).set_body_json(json!({
@@ -277,6 +310,11 @@ impl Fixture {
                                 mintRecipient: owner.into_word(), burnToken: ETHEREUM_SEPOLIA_USDC_ADDRESS,
                                 destinationCaller: B256::ZERO, maxFee: U256::ZERO, minFinalityThreshold: 2000,
                             }.abi_encode());
+                            if burn_accepted.as_ref().is_some_and(|accepted| !accepted.swap(true, Ordering::Relaxed)) {
+                                return ResponseTemplate::new(200)
+                                    .set_delay(TIMEOUT * 3)
+                                    .set_body_json(json!({"jsonrpc":"2.0", "id":req["id"], "result": BURN}));
+                            }
                             json!(BURN)
                         } else {
                             assert_eq!(tx.to(), Some(TRANSMITTER));
@@ -324,12 +362,12 @@ impl Fixture {
         }
     }
 
-    fn command(&self, phase: &str) -> Command {
+    fn command(&self, phase: CliPhase) -> Command {
         self.child_command(Command::new(env::current_exe().unwrap()), phase)
     }
 
-    fn child_command(&self, mut command: Command, phase: &str) -> Command {
-        let writes = matches!(phase, "burn-only" | "resume");
+    fn child_command(&self, mut command: Command, phase: CliPhase) -> Command {
+        let writes = matches!(phase, BurnOnly | Resume);
         command
             .args([
                 "--ignored",
@@ -338,7 +376,7 @@ impl Fixture {
                 "--nocapture",
             ])
             .env_clear()
-            .env("CCTP_TEST_COMMAND", phase)
+            .env("CCTP_TEST_COMMAND", phase.argument())
             .env("CCTP_TEST_IRIS", self.iris.uri())
             .env("TESTNET_PRIVATE_KEY", if writes { KEY } else { "" })
             .env("EXECUTE_TRANSFER", if writes { "true" } else { "false" })
@@ -353,7 +391,7 @@ impl Fixture {
         command
     }
 
-    fn spawn(&self, phase: &str) -> Child {
+    fn spawn(&self, phase: CliPhase) -> Child {
         self.command(phase).spawn().unwrap()
     }
 
@@ -378,7 +416,7 @@ impl Fixture {
         }
     }
 
-    async fn run(&self, phase: &str, expected: Outcome) {
+    async fn run(&self, phase: CliPhase, expected: Outcome) {
         expect_exit(self.spawn(phase), expected).await;
     }
 
@@ -386,7 +424,7 @@ impl Fixture {
         let reads = self.nonce_reads.load(Ordering::Relaxed);
         let positive_reads = self.positive_nonce_reads.load(Ordering::Relaxed);
         self.run(
-            "verify",
+            Verify,
             if used {
                 Outcome::Success
             } else {
@@ -401,26 +439,34 @@ impl Fixture {
         );
     }
 
-    async fn resume_waiting_at(&self, milestone: &str, reached: impl Fn() -> bool) -> Child {
-        let mut child = self.spawn("resume");
+    async fn child_waiting_at(
+        &self,
+        phase: CliPhase,
+        milestone: &str,
+        reached: impl Fn() -> bool,
+    ) -> Child {
+        let mut child = self.spawn(phase);
         let done = wait_until(|| child.try_wait().unwrap().is_some() || reached()).await;
         if done && child.try_wait().unwrap().is_none() && reached() {
             return child;
         }
         let _ = child.kill();
         let output = child.wait_with_output().unwrap();
-        panic!("resume did not reach {milestone}: {}", output_text(&output));
+        panic!(
+            "{phase:?} did not reach {milestone}: {}",
+            output_text(&output)
+        );
     }
 
-    async fn interrupt_resume_at(&self, milestone: &str, reached: impl Fn() -> bool) {
-        let mut child = self.resume_waiting_at(milestone, reached).await;
+    async fn interrupt_at(&self, phase: CliPhase, milestone: &str, reached: impl Fn() -> bool) {
+        let mut child = self.child_waiting_at(phase, milestone, reached).await;
         child.kill().unwrap();
         child.wait().unwrap();
     }
 
     async fn interrupt_after_hash_saved(&self) {
         let journal = self.home.path().join("burn.json.mint");
-        self.interrupt_resume_at("recorded mint hash", || {
+        self.interrupt_at(Resume, "recorded mint hash", || {
             let Some(mint) = *self.received_mint.lock().unwrap() else {
                 return false;
             };
@@ -432,7 +478,7 @@ impl Fixture {
     }
 
     async fn burn_once(&self) {
-        self.run("burn-only", Outcome::Success).await;
+        self.run(BurnOnly, Outcome::Success).await;
         self.assert_sends(1, 0).await;
         assert!(self.iris.received_requests().await.unwrap().is_empty());
     }
@@ -569,7 +615,7 @@ async fn verify_saved_burn_with_source_and_iris_unavailable(
     let positive_reads = fixture.positive_nonce_reads.load(Ordering::Relaxed);
 
     // This child has no signing key; the destination mock validates the exact nonce calldata.
-    let output = collect_child(fixture.spawn("verify")).await;
+    let output = collect_child(fixture.spawn(Verify)).await;
     let text = output_text(&output);
     fixture.assert_one_send_per_chain().await;
     assert_eq!(
@@ -603,10 +649,10 @@ async fn legacy_checkpoint_can_record_evidence_without_a_signer_or_chain_write()
     fixture.burn_once().await;
     fixture.seed_legacy_mint(NONCE);
     let initial = saved_files(fixture.home.path());
-    fixture.run("verify", Outcome::EvidenceMissing).await;
+    fixture.run(Verify, Outcome::EvidenceMissing).await;
     assert_eq!(saved_files(fixture.home.path()), initial);
     let dest_requests = fixture.dest.received_requests().await.unwrap().len();
-    fixture.run("record-evidence", Outcome::Success).await;
+    fixture.run(RecordEvidence, Outcome::Success).await;
     let mut recorded = saved_files(fixture.home.path());
     assert!(recorded.remove(Path::new("burn.json.receipt")).is_some());
     assert_eq!(recorded, initial);
@@ -619,7 +665,7 @@ async fn legacy_checkpoint_can_record_evidence_without_a_signer_or_chain_write()
     fixture.make_origin_unavailable().await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
     let child = fixture
-        .command("verify")
+        .command(Verify)
         .env_remove("SOURCE_RPC_URL")
         .env_remove("SOURCE_CHAIN")
         .env_remove("DESTINATION_CHAIN")
@@ -638,11 +684,9 @@ async fn legacy_mint_nonce_conflict_prevents_saving_receipt_evidence() {
     let before = saved_files(fixture.home.path());
     // Even a positive read for the freshly selected nonce must not supersede the old attempt.
     fixture.nonce_used.store(true, Ordering::Relaxed);
-    fixture
-        .run("record-evidence", Outcome::EvidenceMismatch)
-        .await;
-    fixture.run("resume", Outcome::EvidenceMismatch).await;
-    fixture.run("verify", Outcome::EvidenceMissing).await;
+    fixture.run(RecordEvidence, Outcome::EvidenceMismatch).await;
+    fixture.run(Resume, Outcome::EvidenceMismatch).await;
+    fixture.run(Verify, Outcome::EvidenceMissing).await;
     assert_eq!(saved_files(fixture.home.path()), before);
     fixture.assert_sends(1, 0).await;
 }
@@ -655,7 +699,7 @@ async fn legacy_mint_nonce_conflict_prevents_saving_receipt_evidence() {
 async fn unreadable_mint_journal_blocks_resume_but_not_verification(#[case] directory: bool) {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    fixture.run("record-evidence", Outcome::Success).await;
+    fixture.run(RecordEvidence, Outcome::Success).await;
     let files = saved_files(fixture.home.path());
     let journal = fixture.home.path().join("burn.json.mint");
     let target = Path::new("burn.json.mint");
@@ -669,9 +713,9 @@ async fn unreadable_mint_journal_blocks_resume_but_not_verification(#[case] dire
     fixture.nonce_used.store(true, Ordering::Relaxed);
 
     fixture
-        .run("record-evidence", Outcome::JournalUnavailable)
+        .run(RecordEvidence, Outcome::JournalUnavailable)
         .await;
-    fixture.run("resume", Outcome::JournalUnavailable).await;
+    fixture.run(Resume, Outcome::JournalUnavailable).await;
     assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 0);
     fixture.make_origin_unavailable().await;
     fixture.verify(true).await;
@@ -699,7 +743,7 @@ async fn verify_rejects_invalid_saved_evidence_without_rpc(
 ) {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    fixture.run("record-evidence", Outcome::Success).await;
+    fixture.run(RecordEvidence, Outcome::Success).await;
     let path = fixture.home.path().join("burn.json.receipt");
     if corruption == "torn" {
         fs::write(&path, b"{\"burn\":").unwrap();
@@ -726,7 +770,7 @@ async fn verify_rejects_invalid_saved_evidence_without_rpc(
     fixture.nonce_used.store(true, Ordering::Relaxed);
     let checkpoint = saved_files(fixture.home.path());
     let dest_requests = fixture.dest.received_requests().await.unwrap().len();
-    fixture.run("verify", expected).await;
+    fixture.run(Verify, expected).await;
     assert_eq!(
         fixture.dest.received_requests().await.unwrap().len(),
         dest_requests
@@ -742,7 +786,7 @@ async fn verify_rejects_invalid_saved_evidence_without_rpc(
 async fn verify_fails_closed_when_destination_status_is_unavailable(#[case] invalid_status: bool) {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    fixture.run("record-evidence", Outcome::Success).await;
+    fixture.run(RecordEvidence, Outcome::Success).await;
     fixture.make_origin_unavailable().await;
     if invalid_status {
         fixture.invalid_nonce_status.store(true, Ordering::Relaxed);
@@ -750,7 +794,7 @@ async fn verify_fails_closed_when_destination_status_is_unavailable(#[case] inva
         fixture.fail_nonce_read.store(1, Ordering::Relaxed);
     }
     let checkpoint = saved_files(fixture.home.path());
-    fixture.run("verify", Outcome::ContractFailed).await;
+    fixture.run(Verify, Outcome::ContractFailed).await;
     assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 1);
     assert_eq!(saved_files(fixture.home.path()), checkpoint);
     fixture.assert_sends(1, 0).await;
@@ -760,7 +804,7 @@ async fn verify_fails_closed_when_destination_status_is_unavailable(#[case] inva
 async fn verify_rejects_the_wrong_destination_network_before_reading_the_nonce() {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    fixture.run("record-evidence", Outcome::Success).await;
+    fixture.run(RecordEvidence, Outcome::Success).await;
     fixture.make_origin_unavailable().await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
     Mock::given(method("POST"))
@@ -777,9 +821,7 @@ async fn verify_rejects_the_wrong_destination_network_before_reading_the_nonce()
         .await;
     let checkpoint = saved_files(fixture.home.path());
     let before = fixture.dest.received_requests().await.unwrap().len();
-    fixture
-        .run("verify", Outcome::WrongDestinationNetwork)
-        .await;
+    fixture.run(Verify, Outcome::WrongDestinationNetwork).await;
     let requests = fixture.dest.received_requests().await.unwrap();
     let methods: Vec<_> = requests[before..]
         .iter()
@@ -801,14 +843,14 @@ async fn restart_tracks_pending_mint_without_resending() {
         fixture.receipt_status.store(state, Ordering::Relaxed);
         let is_receipt = |method: &str| method == "eth_getTransactionReceipt";
         let before = rpc_count(&fixture.dest, is_receipt).await;
-        fixture.run("resume", expected).await;
+        fixture.run(Resume, expected).await;
         assert_eq!(rpc_count(&fixture.dest, is_receipt).await, before + 1);
     }
     fixture.receipt_status.store(INCLUDED, Ordering::Relaxed);
     let reads_before = fixture.nonce_reads.load(Ordering::Relaxed);
     // A successful receipt is not settlement: the process must still be polling the unused nonce.
     let waiting = fixture
-        .resume_waiting_at("nonce polling after a successful receipt", || {
+        .child_waiting_at(Resume, "nonce polling after a successful receipt", || {
             fixture.nonce_reads.load(Ordering::Relaxed) >= reads_before + 2
         })
         .await;
@@ -819,7 +861,7 @@ async fn restart_tracks_pending_mint_without_resending() {
         fixture.positive_nonce_reads.load(Ordering::Relaxed) > positive_reads,
         "wait must observe a used nonce before succeeding"
     );
-    fixture.run("resume", Outcome::Success).await;
+    fixture.run(Resume, Outcome::Success).await;
     fixture.verify(true).await;
     fixture.assert_one_send_per_chain().await;
 }
@@ -836,7 +878,7 @@ async fn resume_cannot_start_a_mint_if_receipt_publication_fails() {
     std::os::unix::fs::symlink(missing, &evidence).unwrap();
     let before = fixture.dest.received_requests().await.unwrap().len();
 
-    let output = collect_child(fixture.spawn("resume")).await;
+    let output = collect_child(fixture.spawn(Resume)).await;
     let requests = fixture.dest.received_requests().await.unwrap();
     let methods: Vec<_> = requests[before..]
         .iter()
@@ -886,7 +928,7 @@ async fn resume_requires_directory_sync_even_if_receipt_is_already_visible() {
             .arg(&trace_path)
             .arg("--")
             .arg(env::current_exe().unwrap());
-        let child = fixture.child_command(strace, "resume").spawn().unwrap();
+        let child = fixture.child_command(strace, Resume).spawn().unwrap();
         expect_exit(child, Outcome::EvidenceWriteFailed).await;
 
         // Check the injected failure hit the directory descriptor, not the staged file.
@@ -939,7 +981,7 @@ async fn restart_can_retry_a_failure_known_to_precede_broadcast(#[case] estimate
     }
     fixture
         .run(
-            "resume",
+            Resume,
             if estimate {
                 Outcome::PreparationFailed
             } else {
@@ -971,7 +1013,7 @@ async fn restart_does_not_retry_an_ambiguous_submission(#[case] reply: MintReply
     let fixture = Fixture::new(reply).await;
     fixture.burn_once().await;
     for _ in 0..2 {
-        fixture.run("resume", Outcome::SubmissionUnknown).await;
+        fixture.run(Resume, Outcome::SubmissionUnknown).await;
     }
     assert!(fs::read(fixture.home.path().join("burn.json.mint"))
         .unwrap()
@@ -983,7 +1025,7 @@ async fn restart_does_not_retry_an_ambiguous_submission(#[case] reply: MintReply
 async fn failed_send_can_only_be_overruled_by_observed_receipt() {
     let fixture = Fixture::new(MintReply::RelayerWins).await;
     fixture.burn_once().await;
-    fixture.run("resume", Outcome::Success).await;
+    fixture.run(Resume, Outcome::Success).await;
     assert!(fixture.positive_nonce_reads.load(Ordering::Relaxed) > 0);
     fixture.verify(true).await;
     fixture.assert_one_send_per_chain().await;
@@ -993,7 +1035,7 @@ async fn failed_send_can_only_be_overruled_by_observed_receipt() {
 async fn relayer_winning_during_preparation_does_not_arm_or_send() {
     let fixture = Fixture::new(MintReply::RelayerWinsDuringEstimate).await;
     fixture.burn_once().await;
-    fixture.run("resume", Outcome::Success).await;
+    fixture.run(Resume, Outcome::Success).await;
     assert!(fixture.positive_nonce_reads.load(Ordering::Relaxed) > 0);
     assert!(!fixture.home.path().join("burn.json.mint").exists());
     fixture.assert_sends(1, 0).await;
@@ -1007,7 +1049,7 @@ async fn orphaned_sidecar_blocks_a_new_burn(#[case] name: &str, #[case] expected
     let fixture = Fixture::new(MintReply::Hash).await;
     let sidecar = fixture.home.path().join(name);
     fs::write(&sidecar, b"old data").unwrap();
-    fixture.run("burn-only", expected).await;
+    fixture.run(BurnOnly, expected).await;
     assert_eq!(fs::read(sidecar).unwrap(), b"old data");
     assert!(!fixture.home.path().join("burn.json").exists());
     fixture.assert_sends(0, 0).await;
@@ -1017,7 +1059,7 @@ async fn orphaned_sidecar_blocks_a_new_burn(#[case] name: &str, #[case] expected
 async fn verify_unused_nonce_does_not_prepare_or_submit() {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    fixture.run("record-evidence", Outcome::Success).await;
+    fixture.run(RecordEvidence, Outcome::Success).await;
     fixture.verify(false).await;
     assert!(!fixture.home.path().join("burn.json.mint").exists());
     assert_eq!(
@@ -1028,11 +1070,38 @@ async fn verify_unused_nonce_does_not_prepare_or_submit() {
 }
 
 #[tokio::test]
+async fn restart_does_not_reburn_when_process_dies_before_the_source_reply() {
+    let burn_accepted = Arc::new(AtomicBool::new(false));
+    let fixture =
+        Fixture::with_delayed_burn_reply(MintReply::Hash, Some(burn_accepted.clone())).await;
+    fixture
+        .interrupt_at(BurnOnly, "validated source burn at the RPC", || {
+            burn_accepted.load(Ordering::Relaxed)
+        })
+        .await;
+    let reserved = saved_files(fixture.home.path());
+    assert_eq!(
+        reserved,
+        BTreeMap::from([(PathBuf::from("burn.json"), vec![])])
+    );
+    fixture.assert_sends(1, 0).await;
+
+    let retry = collect_child(fixture.spawn(BurnOnly)).await;
+    fixture.assert_sends(1, 0).await;
+    assert_eq!(saved_files(fixture.home.path()), reserved);
+    assert_outcome(&retry, Outcome::CheckpointExistsOrUnavailable);
+    fixture.run(Resume, Outcome::CheckpointUnreadable).await;
+    assert_eq!(saved_files(fixture.home.path()), reserved);
+    fixture.assert_sends(1, 0).await;
+    assert!(fixture.iris.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
     let fixture = Fixture::new(MintReply::DelayedHash).await;
     fixture.burn_once().await;
     fixture
-        .interrupt_resume_at("validated mint request at the RPC", || {
+        .interrupt_at(Resume, "validated mint request at the RPC", || {
             fixture.received_mint.lock().unwrap().is_some()
         })
         .await;
@@ -1040,7 +1109,7 @@ async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
         .unwrap()
         .is_empty());
 
-    fixture.run("resume", Outcome::SubmissionUnknown).await;
+    fixture.run(Resume, Outcome::SubmissionUnknown).await;
     fixture.make_origin_unavailable().await;
     fixture.verify(false).await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
