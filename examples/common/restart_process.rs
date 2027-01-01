@@ -1190,6 +1190,8 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
         },
     )
     .await;
+    // On unwind, disconnect the reply gate before tearing down either mock server.
+    let release_reply = release;
     fixture.burn_once().await;
     let mint_sends = || async {
         rpc_count(&fixture.dest, is_rpc_send).await + rpc_count(&race.competitor, is_rpc_send).await
@@ -1217,7 +1219,7 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
             _ => {
                 let _ = first.kill();
                 let _ = second.kill();
-                drop(release);
+                drop(release_reply);
                 let first = first.wait_with_output().unwrap();
                 let second = second.wait_with_output().unwrap();
                 assert_eq!(
@@ -1260,7 +1262,7 @@ async fn live_resumes_race_for_one_mint_and_verify_while_the_reply_is_pending() 
         Err(std::sync::TryLockError::WouldBlock)
     ));
     drop(winner);
-    release.send(()).unwrap();
+    release_reply.send(()).unwrap();
 
     assert_eq!(saved_files(fixture.home.path()), pending);
     assert_eq!(
