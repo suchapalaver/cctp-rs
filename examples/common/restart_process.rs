@@ -7,10 +7,9 @@
 
 use std::{
     env, fs,
-    path::PathBuf,
     process::{Child, Command, ExitCode, Output, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     time::Duration,
@@ -31,7 +30,7 @@ use wiremock::{
     Mock, MockServer, Request, ResponseTemplate,
 };
 
-use super::{run_cli, IrisEndpoint};
+use super::{run_cli, test_dir::TestDir, IrisEndpoint};
 
 include!("../../tests/fixtures/attested_v2.rs");
 
@@ -85,7 +84,7 @@ enum MintReply {
 }
 
 struct Fixture {
-    home: PathBuf,
+    home: TestDir,
     source: MockServer,
     dest: MockServer,
     iris: MockServer,
@@ -95,13 +94,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new(mint_reply: MintReply) -> Self {
-        static DIR: AtomicUsize = AtomicUsize::new(0);
-        let home = env::temp_dir().join(format!(
-            "cctp-restart-{}-{}",
-            std::process::id(),
-            DIR.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&home).unwrap();
+        let home = TestDir::new();
         let (source, dest, iris) = tokio::join!(
             MockServer::start(),
             MockServer::start(),
@@ -129,7 +122,7 @@ impl Fixture {
             .await;
         let state = Arc::new(AtomicU8::new(PENDING));
         let mint_received = Arc::new(AtomicBool::new(false));
-        let journal = home.join("burn.json.mint");
+        let journal = home.path().join("burn.json.mint");
         for (server, is_source) in [(&source, true), (&dest, false)] {
             let log = log.clone();
             let journal = journal.clone();
@@ -240,7 +233,7 @@ impl Fixture {
             .env("DESTINATION_CHAIN", "base-sepolia")
             .env("SOURCE_RPC_URL", self.source.uri())
             .env("DESTINATION_RPC_URL", self.dest.uri())
-            .current_dir(&self.home)
+            .current_dir(self.home.path())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -318,12 +311,6 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.home);
-    }
-}
-
 fn receipt(hash: TxHash, owner: Address, status: &str, logs: Vec<Value>) -> Value {
     json!({"transactionHash": hash, "status": status, "from": owner, "blockNumber": "0x1",
         "gasUsed": "0x5208", "cumulativeGasUsed": "0x5208", "logsBloom": Bloom::ZERO, "logs": logs})
@@ -341,7 +328,7 @@ fn output_text(output: &Output) -> String {
 async fn restart_tracks_pending_mint_without_resending() {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    let journal = fixture.home.join("burn.json.mint");
+    let journal = fixture.home.path().join("burn.json.mint");
     fixture
         .interrupt_resume_at("recorded mint hash", || {
             fs::read_to_string(&journal).is_ok_and(|data| {
@@ -384,7 +371,7 @@ async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
             fixture.mint_received.load(Ordering::Acquire)
         })
         .await;
-    assert!(fs::read(fixture.home.join("burn.json.mint"))
+    assert!(fs::read(fixture.home.path().join("burn.json.mint"))
         .unwrap()
         .is_empty());
 

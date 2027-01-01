@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use super::funded_v2::{tx_url, FundedV2Error, FundedV2Route};
 use super::mint_attempt::MintJournal;
+use super::restart_policy::{
+    after_journal, after_nonce, check_recorded_receipt, MintAction, NonceAction, RecoveryMode,
+};
 use super::{confirm_destination, confirm_source, connect_route, read_signer, IrisEndpoint};
 
 pub(super) enum Phase {
@@ -80,12 +83,6 @@ pub(super) fn save_checkpoint(
         .map_err(|_| FundedV2Error::CheckpointWrite)
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum RecoveryMode {
-    Resume,
-    Verify,
-}
-
 pub(super) async fn recover(
     route: &FundedV2Route,
     path: &Path,
@@ -127,47 +124,45 @@ pub(super) async fn recover(
     let (message, attestation) = bridge
         .get_burn_attestation(saved.burn, selector, polling)
         .await?;
-    let already_relayed = if bridge.is_message_received(&message).await? {
-        true
-    } else if matches!(mode, RecoveryMode::Verify) {
-        return Err(FundedV2Error::CheckpointNotSettled);
-    } else {
-        let journal = MintJournal::for_checkpoint(path);
-        let nonce = ParsedV2Message::parse(&message)
-            .map_err(CctpError::from)?
-            .header()
-            .nonce();
-        if let Some(tx_hash) = journal.submitted(saved.burn, nonce)? {
-            println!(
-                "Checking recorded mint: {tx_hash} ({})",
-                tx_url(destination_chain, tx_hash)
-            );
-            let receipt = destination
-                .get_transaction_receipt(tx_hash)
-                .await
+    let already_relayed = match after_nonce(mode, bridge.is_message_received(&message).await)? {
+        NonceAction::ReportReceipt => true,
+        NonceAction::ReadJournal => {
+            let journal = MintJournal::for_checkpoint(path);
+            let nonce = ParsedV2Message::parse(&message)
                 .map_err(CctpError::from)?
-                .ok_or(FundedV2Error::MintPending { tx_hash })?;
-            if receipt.transaction_hash != tx_hash {
-                return Err(FundedV2Error::MintSubmissionUnknown);
-            }
-            if !receipt.status() {
-                return Err(FundedV2Error::MintReverted { tx_hash });
-            }
-            false
-        } else {
-            // Resolve the attestation before arming the journal. After this point, an error
-            // or crash might hide a broadcast, so the marker must never trigger a resend.
-            let attempt = journal.begin(saved.burn, nonce)?;
-            match bridge
-                .mint_if_needed(message.clone(), attestation, saved.owner)
-                .await
-                .map_err(|_| FundedV2Error::MintSubmissionUnknown)?
-            {
-                MintResult::AlreadyRelayed => true,
-                MintResult::Minted(tx) => {
-                    attempt.record(tx)?;
-                    println!("Mint submitted: {tx} ({})", tx_url(destination_chain, tx));
+                .header()
+                .nonce();
+            match after_journal(journal.inspect(saved.burn, nonce)?)? {
+                MintAction::InspectReceipt(tx_hash) => {
+                    println!(
+                        "Checking recorded mint: {tx_hash} ({})",
+                        tx_url(destination_chain, tx_hash)
+                    );
+                    let receipt = destination
+                        .get_transaction_receipt(tx_hash)
+                        .await
+                        .map_err(CctpError::from)?;
+                    check_recorded_receipt(
+                        tx_hash,
+                        receipt.map(|receipt| (receipt.transaction_hash, receipt.status())),
+                    )?;
                     false
+                }
+                MintAction::ClaimAttempt => {
+                    // The plan is not authorization. Only the exclusive claim permits a send.
+                    let attempt = journal.begin(saved.burn, nonce)?;
+                    match bridge
+                        .mint_if_needed(message.clone(), attestation, saved.owner)
+                        .await
+                        .map_err(|_| FundedV2Error::MintSubmissionUnknown)?
+                    {
+                        MintResult::AlreadyRelayed => true,
+                        MintResult::Minted(tx) => {
+                            attempt.record(tx)?;
+                            println!("Mint submitted: {tx} ({})", tx_url(destination_chain, tx));
+                            false
+                        }
+                    }
                 }
             }
         }

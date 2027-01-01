@@ -7,8 +7,11 @@
 pub mod funded_v2;
 mod mint_attempt;
 mod restart;
+mod restart_policy;
 #[cfg(test)]
 mod restart_process;
+#[cfg(test)]
+mod test_dir;
 
 use std::{env, ffi::OsString, process::ExitCode, time::Duration};
 
@@ -26,7 +29,8 @@ use funded_v2::{
     format_eth_balance, format_usdc_balance, redacted_rpc_url, tx_url, FundedV2Error,
     FundedV2Route, DEFAULT_TRANSFER_AMOUNT, MIN_NATIVE_BALANCE_WEI,
 };
-use restart::{Phase, RecoveryMode};
+use restart::Phase;
+use restart_policy::RecoveryMode;
 use url::Url;
 
 const FAST_FEE_BUFFER_PERCENT: u32 = 20;
