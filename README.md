@@ -306,9 +306,11 @@ let result = bridge
 
 The index is zero-based in the **full receipt `logs` array**, not the
 block-wide `logIndex` RPC field. Use the `MessageSent` log from the configured
-source V2 transmitter. If you know the canonical nonce from Iris, use
-`V2BurnSelector::Nonce(nonce)` instead; this also works for identical burns in
-a batch, where selection by receipt log is ambiguous. Unlike the legacy
+source V2 transmitter. The index refers to the receipt currently served by the
+source RPC, so do not assume it still identifies the same burn after a reorg.
+If you have previously recorded the canonical nonce from Iris, prefer
+`V2BurnSelector::Nonce(nonce)` in that case. A known nonce also works for
+identical burns in a batch, where selection by receipt log is ambiguous. Unlike the legacy
 `get_attestation` lookup, neither selector takes a ready sibling just because
 it appears first. If the source receipt is not available yet, retry recovery
 with the same hash rather than burning again.

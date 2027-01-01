@@ -5,66 +5,30 @@
 //! Shared preflight and settlement checks for the two opt-in testnet examples.
 
 pub mod funded_v2;
+mod restart;
 
-use std::{env, fs::File, io::Write, path::PathBuf, process::ExitCode, time::Duration};
+use std::{env, process::ExitCode, time::Duration};
 
 use alloy_chains::NamedChain;
 use alloy_network::EthereumWallet;
-use alloy_primitives::{keccak256, Address, TxHash, U256};
+use alloy_primitives::{Address, TxHash, U256};
 use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
 use alloy_rpc_types::TransactionReceipt;
 use alloy_signer_local::PrivateKeySigner;
 use cctp_rs::{
     AttestationBytes, CctpError, CctpV2, CctpV2Bridge, Erc20Contract, FinalityThreshold,
-    MintResult, PollingConfig, ReceiptPolling, TransferMode, V2BurnSelector,
+    MintResult, PollingConfig, ReceiptPolling, TransferMode,
 };
 use funded_v2::{
     format_eth_balance, format_usdc_balance, redacted_rpc_url, tx_url, FundedV2Error,
     FundedV2Route, DEFAULT_TRANSFER_AMOUNT, MIN_NATIVE_BALANCE_WEI,
 };
-use serde::{Deserialize, Serialize};
+use restart::{Phase, RecoveryMode};
 use url::Url;
 
 const FAST_FEE_BUFFER_PERCENT: u32 = 20;
 // Five minutes of scheduled sleeps plus one minute for all destination reads.
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(360);
-
-enum Phase {
-    Full,
-    BurnOnly(PathBuf),
-    Resume(PathBuf),
-    Verify(PathBuf),
-}
-
-impl Phase {
-    fn parse() -> Result<Self, FundedV2Error> {
-        let mut args = env::args_os().skip(1);
-        let Some(command) = args.next() else {
-            return Ok(Self::Full);
-        };
-        let path = args
-            .next()
-            .filter(|p| !p.is_empty())
-            .ok_or(FundedV2Error::InvalidPhase)?;
-        if args.next().is_some() {
-            return Err(FundedV2Error::InvalidPhase);
-        }
-        match command.to_str() {
-            Some("burn-only") => Ok(Self::BurnOnly(path.into())),
-            Some("resume") => Ok(Self::Resume(path.into())),
-            Some("verify") => Ok(Self::Verify(path.into())),
-            _ => Err(FundedV2Error::InvalidPhase),
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-struct BurnCheckpoint {
-    source: u64,
-    destination: u64,
-    owner: Address,
-    burn: TxHash,
-}
 
 pub async fn run(finality: FinalityThreshold) -> ExitCode {
     match validate(finality).await {
@@ -100,89 +64,24 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
         return Err(CctpError::FastTransferUnsupported { source_chain }.into());
     }
 
-    let signer: PrivateKeySigner = env::var("TESTNET_PRIVATE_KEY")
-        .map_err(|_| FundedV2Error::InvalidSigningKey)?
-        .parse()
-        .map_err(|_| FundedV2Error::InvalidSigningKey)?;
-    let owner = signer.address();
-    // Verify still calls the public resume API, but an empty wallet cannot sign
-    // anything if the message turns out to be unused (e.g. after a reorg).
-    let wallet = if matches!(phase, Phase::Verify(_)) {
-        EthereumWallet::default()
-    } else {
-        EthereumWallet::from(signer)
-    };
-    println!("{finality} from {source_chain} to {destination_chain}");
-    println!("Sender and recipient: {owner}");
-    println!("Source RPC: {}", redacted_rpc_url(&route.source_rpc_url));
-    println!(
-        "Destination RPC: {}",
-        redacted_rpc_url(&route.destination_rpc_url)
-    );
-
-    let source = provider(source_chain, &route.source_rpc_url, wallet.clone());
-    let destination = provider(destination_chain, &route.destination_rpc_url, wallet);
-    tokio::try_join!(
-        check_network(&source, source_chain),
-        check_network(&destination, destination_chain),
-    )?;
-
     let polling = match finality {
         FinalityThreshold::Standard => PollingConfig::default(),
         FinalityThreshold::Fast => PollingConfig::fast_transfer(),
     };
-    if let Phase::Resume(ref path) | Phase::Verify(ref path) = phase {
-        let input = File::open(path).map_err(|_| FundedV2Error::CheckpointRead)?;
-        let saved: BurnCheckpoint = serde_json::from_reader(std::io::BufReader::new(input))
-            .map_err(|_| FundedV2Error::CheckpointRead)?;
-        if (saved.source, saved.destination, saved.owner)
-            != (source_chain.into(), destination_chain.into(), owner)
-        {
-            return Err(FundedV2Error::CheckpointMismatch);
+    println!("{finality} from {source_chain} to {destination_chain}");
+    match &phase {
+        Phase::Resume(path) => {
+            return restart::recover(&route, path, polling, RecoveryMode::Resume).await
         }
-        let bridge = CctpV2Bridge::from_route(route.route)
-            .source_provider(source.clone())
-            .destination_provider(destination)
-            .recipient(owner)
-            .build();
-        if bridge.api_url().host_str() != Some("iris-api-sandbox.circle.com") {
-            return Err(FundedV2Error::UnexpectedIrisHost);
+        Phase::Verify(path) => {
+            return restart::recover(&route, path, polling, RecoveryMode::Verify).await
         }
-        let receipt = confirm_source(&source, saved.burn).await?;
-        let transmitter = source_chain.message_transmitter_v2_address()?;
-        let selector = receipt_selector(&receipt, transmitter, saved.burn)?;
-        println!("Recovering burn {} ({selector:?})", saved.burn);
-        let verify = matches!(phase, Phase::Verify(_));
-        if verify {
-            let (message, _) = bridge
-                .get_burn_attestation(saved.burn, selector, polling)
-                .await?;
-            if !bridge.is_message_received(&message).await? {
-                return Err(FundedV2Error::CheckpointNotSettled);
-            }
-        }
-        match bridge
-            .resume_burn(saved.burn, selector, polling, owner)
-            .await?
-        {
-            MintResult::AlreadyRelayed => {
-                println!("AlreadyRelayed: destination reports the exact nonce as used")
-            }
-            MintResult::Minted(tx) if !verify => {
-                println!("Mint submitted: {tx} ({})", tx_url(destination_chain, tx));
-                let (message, _) = bridge
-                    .get_burn_attestation(saved.burn, selector, polling)
-                    .await?;
-                confirm_destination(&bridge, &message).await?;
-            }
-            MintResult::Minted(_) => return Err(FundedV2Error::CheckpointNotSettled),
-        }
-        println!(
-            "PASSED: {destination_chain} reports receipt for burn {}.",
-            saved.burn
-        );
-        return Ok(());
+        Phase::Full | Phase::BurnOnly(_) => (),
     }
+
+    let signer = read_signer()?;
+    let owner = signer.address();
+    let [source, destination] = connect_route(&route, owner, EthereumWallet::from(signer)).await?;
 
     let amount = U256::from(DEFAULT_TRANSFER_AMOUNT);
     println!("Checking testnet gas and USDC balances");
@@ -242,7 +141,7 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
     }
     // Reserve the checkpoint before any approval or burn; refuse to overwrite it.
     let checkpoint = if let Phase::BurnOnly(path) = phase {
-        Some(File::create_new(path).map_err(|_| FundedV2Error::CheckpointCreate)?)
+        Some(restart::reserve_checkpoint(&path)?)
     } else {
         None
     };
@@ -256,18 +155,15 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
     }
 
     // Fetch the route quote after any wait for approval.
-    let (bridge, polling) = match finality {
-        FinalityThreshold::Standard => (standard, PollingConfig::default()),
+    let bridge = match finality {
+        FinalityThreshold::Standard => standard,
         FinalityThreshold::Fast => {
             println!("Requesting the Fast Transfer fee from Iris");
             let max_fee = standard
                 .calculate_fast_transfer_max_fee(amount, FAST_FEE_BUFFER_PERCENT)
                 .await?;
             println!("Fast max fee: {max_fee} atomic USDC units");
-            (
-                bridge_for(TransferMode::Fast { max_fee }),
-                PollingConfig::fast_transfer(),
-            )
+            bridge_for(TransferMode::Fast { max_fee })
         }
     };
 
@@ -276,24 +172,17 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
         .burn(amount, owner, route.source_usdc_address)
         .await?;
     println!("Burn submitted: {burn} ({})", tx_url(source_chain, burn));
-    if let Some(mut file) = checkpoint {
-        let saved = BurnCheckpoint {
-            source: source_chain.into(),
-            destination: destination_chain.into(),
-            owner,
-            burn,
-        };
-        serde_json::to_writer(&mut file, &saved).map_err(|_| FundedV2Error::CheckpointWrite)?;
-        file.write_all(b"\n")
-            .and_then(|()| file.sync_all())
-            .map_err(|_| FundedV2Error::CheckpointWrite)?;
-        confirm_source(&source, burn).await?;
+    let burn_only = checkpoint.is_some();
+    if let Some(file) = checkpoint {
+        restart::save_checkpoint(file, &route, owner, burn)?;
+    }
+    confirm_source(&source, burn).await?;
+    if burn_only {
         println!(
             "Burn confirmed and checkpoint saved. Exiting without contacting Iris or minting."
         );
         return Ok(());
     }
-    confirm_source(&source, burn).await?;
 
     println!("Polling Iris at {}", bridge.create_url(burn)?);
     let (message, attestation) = bridge.get_attestation(burn, polling).await?;
@@ -303,6 +192,37 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
         "PASSED: {destination_chain} reports receipt of the attested message for burn {burn}."
     );
     Ok(())
+}
+
+fn read_signer() -> Result<PrivateKeySigner, FundedV2Error> {
+    env::var("TESTNET_PRIVATE_KEY")
+        .map_err(|_| FundedV2Error::InvalidSigningKey)?
+        .parse()
+        .map_err(|_| FundedV2Error::InvalidSigningKey)
+}
+
+async fn connect_route(
+    route: &FundedV2Route,
+    owner: Address,
+    wallet: EthereumWallet,
+) -> Result<[impl Provider + Clone; 2], FundedV2Error> {
+    println!("Sender and recipient: {owner}");
+    println!("Source RPC: {}", redacted_rpc_url(&route.source_rpc_url));
+    println!(
+        "Destination RPC: {}",
+        redacted_rpc_url(&route.destination_rpc_url)
+    );
+    let source = provider(route.source_chain(), &route.source_rpc_url, wallet.clone());
+    let destination = provider(
+        route.destination_chain(),
+        &route.destination_rpc_url,
+        wallet,
+    );
+    tokio::try_join!(
+        check_network(&source, route.source_chain()),
+        check_network(&destination, route.destination_chain()),
+    )?;
+    Ok([source, destination])
 }
 
 fn provider(chain: NamedChain, url: &Url, wallet: EthereumWallet) -> impl Provider + Clone {
@@ -348,21 +268,6 @@ async fn balances(
         format_usdc_balance(usdc)
     );
     Ok((gas, usdc))
-}
-
-fn receipt_selector(
-    receipt: &TransactionReceipt,
-    transmitter: Address,
-    tx_hash: TxHash,
-) -> Result<V2BurnSelector, FundedV2Error> {
-    let signature = keccak256(b"MessageSent(bytes)");
-    let mut indexes = receipt.inner.logs().iter().enumerate().filter(|(_, log)| {
-        !log.removed && log.address() == transmitter && log.topic0() == Some(&signature)
-    });
-    match (indexes.next(), indexes.next()) {
-        (Some((index, _)), None) => Ok(V2BurnSelector::ReceiptLogIndex(index)),
-        _ => Err(FundedV2Error::CheckpointBurnLog { tx_hash }),
-    }
 }
 
 async fn confirm_source(
@@ -446,41 +351,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[rstest]
-    #[case::one_cctp_log(&[false, true], Some(1))]
-    #[case::foreign_logs_only(&[false], None)]
-    #[case::ambiguous_burn(&[true, false, true], None)]
-    fn checkpoint_selects_only_a_unique_source_transmitter_log(
-        #[case] emitters: &[bool],
-        #[case] expected: Option<usize>,
-    ) {
-        let transmitter = Address::repeat_byte(0x11);
-        let tx = TxHash::repeat_byte(0x22);
-        let logs: Vec<_> = emitters
-            .iter()
-            .map(|matches| {
-                serde_json::json!({
-                    "address": if *matches { transmitter } else { Address::ZERO },
-                    "topics": [keccak256(b"MessageSent(bytes)")],
-                    "data": "0x", "logIndex": "0x29",
-                })
-            })
-            .collect();
-        let receipt = serde_json::from_value(serde_json::json!({
-            "transactionHash": tx, "status": "0x1", "from": Address::ZERO,
-            "gasUsed": "0x5208", "cumulativeGasUsed": "0x5208",
-            "logsBloom": alloy_primitives::Bloom::ZERO, "logs": logs,
-        }))
-        .unwrap();
-        let actual = receipt_selector(&receipt, transmitter, tx);
-        match expected {
-            Some(index) => assert_eq!(actual.unwrap(), V2BurnSelector::ReceiptLogIndex(index)),
-            None => assert!(
-                matches!(actual, Err(FundedV2Error::CheckpointBurnLog { tx_hash }) if tx_hash == tx)
-            ),
-        }
     }
 
     #[rstest]

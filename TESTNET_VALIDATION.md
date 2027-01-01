@@ -56,8 +56,9 @@ EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation
 
 Run the read-only preflight above first. For Ethereum Sepolia → Base Sepolia,
 set `SOURCE_CHAIN=sepolia` and `DESTINATION_CHAIN=base-sepolia`. Keep the same
-route, wallet and RPC settings for all phases. Use a fresh checkpoint path
-in a directory you can find again:
+route and RPC settings for all phases, and use the same wallet for `burn-only`
+and `resume`. `verify` reads the public wallet address from the checkpoint and
+does not require `TESTNET_PRIVATE_KEY`. Use a fresh checkpoint path:
 
 ```sh
 # 1. Approve if needed, burn 1 testnet USDC, save the burn hash, and exit.
@@ -66,7 +67,7 @@ EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation -- burn-on
 # 2. In a fresh process, recover that exact burn and wait for destination receipt.
 EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation -- resume "$HOME/cctp-sepolia-burn.json"
 
-# 3. Replay recovery with no signing wallet attached. Expect AlreadyRelayed.
+# 3. Replay recovery without a private key. Expect AlreadyRelayed.
 EXECUTE_TRANSFER=false cargo run --locked --example testnet_validation -- verify "$HOME/cctp-sepolia-burn.json"
 ```
 

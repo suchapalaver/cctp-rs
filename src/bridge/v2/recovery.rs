@@ -11,7 +11,7 @@ use alloy_network::Ethereum;
 use alloy_primitives::{Address, TxHash, B256};
 use alloy_provider::Provider;
 use alloy_sol_types::SolEvent;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 /// Identifies one CCTP v2 burn within an already-submitted source transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +19,9 @@ use serde::Deserialize;
 pub enum V2BurnSelector {
     /// Zero-based position in the receipt's full `logs` array, including unrelated logs.
     /// This is not the RPC's block-wide `logIndex`. Use this before the canonical nonce
-    /// is known. Identical source templates require [`Self::Nonce`] instead.
+    /// is known. This identifies a log in the receipt the source RPC serves, not an immutable
+    /// position across reorgs. If a reorg may have changed the receipt, prefer a previously
+    /// recorded [`Self::Nonce`]. Identical source templates also require that selector.
     ReceiptLogIndex(usize),
     /// The nonzero canonical `bytes32` nonce assigned by Circle, not the event's zero placeholder.
     Nonce(B256),
@@ -35,10 +37,51 @@ struct RecoveryResponse {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecoveryMessage {
-    // A hex v2 eventNonce can identify a row even without canonical message bytes.
-    event_nonce: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_event_nonce")]
+    event_nonce: Option<B256>,
     #[serde(flatten)]
     payload: V2Message,
+}
+
+fn deserialize_event_nonce<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<B256>, D::Error> {
+    // A hex v2 eventNonce can identify a row even without canonical message bytes.
+    Ok(Option::<String>::deserialize(deserializer)?.and_then(|s| s.parse().ok()))
+}
+
+enum BurnIdentity {
+    Template(Vec<u8>),
+    Nonce(B256),
+}
+
+impl BurnIdentity {
+    fn matches(&self, entry: &RecoveryMessage) -> bool {
+        let message = entry.payload.message.as_ref().map(AsRef::as_ref);
+        match self {
+            Self::Template(template) => message.is_some_and(|bytes| same_burn(bytes, template)),
+            Self::Nonce(nonce) => {
+                entry.event_nonce == Some(*nonce) || message.and_then(wire_nonce) == Some(*nonce)
+            }
+        }
+    }
+}
+
+impl RecoveryResponse {
+    fn select(self, tx_hash: TxHash, identity: &BurnIdentity) -> Result<Option<RecoveryMessage>> {
+        if self.source_tx_hash != tx_hash {
+            return Err(CctpError::V2BurnIdentityMismatch { tx_hash });
+        }
+        let mut matches = self
+            .messages
+            .into_iter()
+            .filter(|entry| identity.matches(entry));
+        let entry = matches.next();
+        if matches.next().is_some() {
+            return Err(CctpError::AmbiguousV2Burn { tx_hash });
+        }
+        Ok(entry)
+    }
 }
 
 impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
@@ -61,79 +104,22 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         selector: V2BurnSelector,
         polling: PollingConfig,
     ) -> Result<(Vec<u8>, AttestationBytes)> {
-        let template = match selector {
+        let identity = match selector {
             V2BurnSelector::ReceiptLogIndex(index) => {
-                Some(self.burn_log_template(tx_hash, index).await?)
+                BurnIdentity::Template(self.burn_log_template(tx_hash, index).await?)
             }
             V2BurnSelector::Nonce(nonce) if nonce.is_zero() => {
                 return Err(CctpError::PlaceholderNonce);
             }
-            V2BurnSelector::Nonce(_) => None,
+            V2BurnSelector::Nonce(nonce) => BurnIdentity::Nonce(nonce),
         };
 
         self.poll_attestation(tx_hash, polling, |response: RecoveryResponse| {
-            if response.source_tx_hash != tx_hash {
-                return Err(CctpError::V2BurnIdentityMismatch { tx_hash });
-            }
             let count = response.messages.len();
-            let mut matches = response
-                .messages
-                .into_iter()
-                .filter(|entry| match selector {
-                    V2BurnSelector::ReceiptLogIndex(_) => entry
-                        .payload
-                        .message
-                        .as_deref()
-                        .zip(template.as_deref())
-                        .is_some_and(|(message, template)| same_burn(message, template)),
-                    V2BurnSelector::Nonce(nonce) => {
-                        entry.event_nonce.as_deref().and_then(|s| s.parse().ok()) == Some(nonce)
-                            || entry
-                                .payload
-                                .message
-                                .as_deref()
-                                .and_then(|bytes| wire_nonce(bytes))
-                                == Some(nonce)
-                    }
-                });
-            let Some(mut entry) = matches.next() else {
-                return Ok((count, V2AttestationOutcome::Pending));
+            let outcome = match response.select(tx_hash, &identity)? {
+                Some(entry) => self.recovery_outcome(tx_hash, &identity, entry)?,
+                None => V2AttestationOutcome::Pending,
             };
-            if matches.next().is_some() {
-                return Err(CctpError::AmbiguousV2Burn { tx_hash });
-            }
-
-            // Iris documents `0x` as an unavailable message. Do not mistake that
-            // pending wire sentinel for an empty complete message.
-            if matches!(
-                entry.payload.status,
-                AttestationStatus::Pending | AttestationStatus::PendingConfirmations
-            ) && entry
-                .payload
-                .message
-                .as_ref()
-                .is_some_and(|bytes| bytes.is_empty())
-            {
-                entry.payload.message = None;
-            }
-            let outcome = select_v2_attestation(&[entry.payload.into_state()]);
-            if let V2AttestationOutcome::Ready { message, .. } = &outcome {
-                let parsed = ParsedV2Message::parse(message)?;
-                let nonce = parsed.header().nonce();
-                if nonce.is_zero() {
-                    return Err(CctpError::PlaceholderNonce);
-                }
-                if matches!(selector, V2BurnSelector::Nonce(expected) if expected != nonce)
-                    || entry
-                        .event_nonce
-                        .as_deref()
-                        .and_then(|s| s.parse::<B256>().ok())
-                        .is_some_and(|event_nonce| event_nonce != nonce)
-                {
-                    return Err(CctpError::V2BurnIdentityMismatch { tx_hash });
-                }
-                self.validate_recovery_route(&parsed)?;
-            }
             Ok((count, outcome))
         })
         .await
@@ -163,6 +149,44 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             .get_burn_attestation(tx_hash, selector, polling)
             .await?;
         self.mint_if_needed(message, attestation, from).await
+    }
+
+    fn recovery_outcome(
+        &self,
+        tx_hash: TxHash,
+        identity: &BurnIdentity,
+        RecoveryMessage {
+            event_nonce,
+            mut payload,
+        }: RecoveryMessage,
+    ) -> Result<V2AttestationOutcome> {
+        // Iris documents `0x` as an unavailable message. Only accept that
+        // sentinel as absent while pending, never for a complete message.
+        if matches!(
+            payload.status,
+            AttestationStatus::Pending | AttestationStatus::PendingConfirmations
+        ) && payload
+            .message
+            .as_ref()
+            .is_some_and(|bytes| bytes.is_empty())
+        {
+            payload.message = None;
+        }
+        let outcome = select_v2_attestation(&[payload.into_state()]);
+        if let V2AttestationOutcome::Ready { message, .. } = &outcome {
+            let parsed = ParsedV2Message::parse(message)?;
+            let nonce = parsed.header().nonce();
+            if nonce.is_zero() {
+                return Err(CctpError::PlaceholderNonce);
+            }
+            if matches!(identity, BurnIdentity::Nonce(expected) if *expected != nonce)
+                || event_nonce.is_some_and(|expected| expected != nonce)
+            {
+                return Err(CctpError::V2BurnIdentityMismatch { tx_hash });
+            }
+            self.validate_recovery_route(&parsed)?;
+        }
+        Ok(outcome)
     }
 
     async fn burn_log_template(&self, tx_hash: TxHash, index: usize) -> Result<Vec<u8>> {
