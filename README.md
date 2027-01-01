@@ -290,6 +290,39 @@ async fn wait_for_standard_transfer<P: Provider + Clone>(
 }
 ```
 
+### Resume an existing V2 burn
+
+Persist the source transaction hash as soon as it is submitted. On restart,
+rebuild the same route and call `resume_burn` instead of `transfer` or `burn`:
+
+```rust,ignore
+use cctp_rs::{PollingConfig, V2BurnSelector};
+
+let selector = V2BurnSelector::ReceiptLogIndex(index_in_receipt_logs);
+let result = bridge
+    .resume_burn(burn_tx_hash, selector, PollingConfig::default(), mint_sender)
+    .await?;
+```
+
+The index is zero-based in the **full receipt `logs` array**, not the
+block-wide `logIndex` RPC field. Use the `MessageSent` log from the configured
+source V2 transmitter. The index refers to the receipt currently served by the
+source RPC, so do not assume it still identifies the same burn after a reorg.
+If you have previously recorded the canonical nonce from Iris, prefer
+`V2BurnSelector::Nonce(nonce)` in that case. A known nonce also works for
+identical burns in a batch, where selection by receipt log is ambiguous. Unlike the legacy
+`get_attestation` lookup, neither selector takes a ready sibling just because
+it appears first. If the source receipt is not available yet, retry recovery
+with the same hash rather than burning again.
+
+Recovery never approves tokens or submits another burn. `AlreadyRelayed`
+means the destination reports the exact nonce as used. `Minted(tx_hash)` only
+means the mint was submitted. Persist that hash and track its receipt:
+restarting while a mint is still pending can submit another destination
+transaction, although CCTP permits only one successful mint per nonce. For
+Circle Forwarding Service or another relayer-managed transfer, use
+`get_burn_attestation` followed by `wait_for_receive` instead of self-relaying.
+
 ### Fast Transfer Fees (V2)
 
 Fast transfers require a `maxFee` cap in burn-token atomic units. The built-in

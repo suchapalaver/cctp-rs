@@ -20,7 +20,7 @@ pub use cctp::Cctp;
 pub use config::{PollingConfig, ReceiptPolling};
 pub use multicall::{batch_token_state, TokenState};
 pub use transfer_mode::TransferMode;
-pub use v2::{CctpV2, MintResult};
+pub use v2::{CctpV2, MintResult, V2BurnSelector};
 
 use crate::contracts::message_transmitter::MessageTransmitter::MessageSent;
 use crate::error::{AttestationFailureKind, CctpError, Result};

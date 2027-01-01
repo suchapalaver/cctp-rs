@@ -5,6 +5,7 @@
 //! Shared preflight and settlement checks for the two opt-in testnet examples.
 
 pub mod funded_v2;
+mod restart;
 
 use std::{env, process::ExitCode, time::Duration};
 
@@ -12,6 +13,7 @@ use alloy_chains::NamedChain;
 use alloy_network::EthereumWallet;
 use alloy_primitives::{Address, TxHash, U256};
 use alloy_provider::{PendingTransactionBuilder, Provider, ProviderBuilder};
+use alloy_rpc_types::TransactionReceipt;
 use alloy_signer_local::PrivateKeySigner;
 use cctp_rs::{
     AttestationBytes, CctpError, CctpV2, CctpV2Bridge, Erc20Contract, FinalityThreshold,
@@ -21,6 +23,7 @@ use funded_v2::{
     format_eth_balance, format_usdc_balance, redacted_rpc_url, tx_url, FundedV2Error,
     FundedV2Route, DEFAULT_TRANSFER_AMOUNT, MIN_NATIVE_BALANCE_WEI,
 };
+use restart::{Phase, RecoveryMode};
 use url::Url;
 
 const FAST_FEE_BUFFER_PERCENT: u32 = 20;
@@ -49,6 +52,11 @@ pub async fn run(finality: FinalityThreshold) -> ExitCode {
 async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
     dotenvy::dotenv().ok();
 
+    let phase = Phase::parse()?;
+    let authorized = env::var("EXECUTE_TRANSFER").as_deref() == Ok("true");
+    if matches!(phase, Phase::BurnOnly(_) | Phase::Resume(_)) && !authorized {
+        return Err(FundedV2Error::PhaseNotAuthorized);
+    }
     let route = FundedV2Route::from_env()?;
     let source_chain = route.source_chain();
     let destination_chain = route.destination_chain();
@@ -56,26 +64,24 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
         return Err(CctpError::FastTransferUnsupported { source_chain }.into());
     }
 
-    let signer: PrivateKeySigner = env::var("TESTNET_PRIVATE_KEY")
-        .map_err(|_| FundedV2Error::InvalidSigningKey)?
-        .parse()
-        .map_err(|_| FundedV2Error::InvalidSigningKey)?;
-    let owner = signer.address();
-    let wallet = EthereumWallet::from(signer);
+    let polling = match finality {
+        FinalityThreshold::Standard => PollingConfig::default(),
+        FinalityThreshold::Fast => PollingConfig::fast_transfer(),
+    };
     println!("{finality} from {source_chain} to {destination_chain}");
-    println!("Sender and recipient: {owner}");
-    println!("Source RPC: {}", redacted_rpc_url(&route.source_rpc_url));
-    println!(
-        "Destination RPC: {}",
-        redacted_rpc_url(&route.destination_rpc_url)
-    );
+    match &phase {
+        Phase::Resume(path) => {
+            return restart::recover(&route, path, polling, RecoveryMode::Resume).await
+        }
+        Phase::Verify(path) => {
+            return restart::recover(&route, path, polling, RecoveryMode::Verify).await
+        }
+        Phase::Full | Phase::BurnOnly(_) => (),
+    }
 
-    let source = provider(source_chain, &route.source_rpc_url, wallet.clone());
-    let destination = provider(destination_chain, &route.destination_rpc_url, wallet);
-    tokio::try_join!(
-        check_network(&source, source_chain),
-        check_network(&destination, destination_chain),
-    )?;
+    let signer = read_signer()?;
+    let owner = signer.address();
+    let [source, destination] = connect_route(&route, owner, EthereumWallet::from(signer)).await?;
 
     let amount = U256::from(DEFAULT_TRANSFER_AMOUNT);
     println!("Checking testnet gas and USDC balances");
@@ -93,7 +99,7 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
         return Err(FundedV2Error::InsufficientFunds);
     }
 
-    if env::var("EXECUTE_TRANSFER").as_deref() != Ok("true") {
+    if !authorized {
         println!("Dry run complete. Set EXECUTE_TRANSFER=true to burn 1 testnet USDC.");
         return Ok(());
     }
@@ -133,6 +139,12 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
             });
         }
     }
+    // Reserve the checkpoint before any approval or burn; refuse to overwrite it.
+    let checkpoint = if let Phase::BurnOnly(path) = phase {
+        Some(restart::reserve_checkpoint(&path)?)
+    } else {
+        None
+    };
     println!("Checking approval for 1 testnet USDC");
     if let Some(tx) = standard
         .ensure_approval(route.source_usdc_address, owner, amount)
@@ -143,18 +155,15 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
     }
 
     // Fetch the route quote after any wait for approval.
-    let (bridge, polling) = match finality {
-        FinalityThreshold::Standard => (standard, PollingConfig::default()),
+    let bridge = match finality {
+        FinalityThreshold::Standard => standard,
         FinalityThreshold::Fast => {
             println!("Requesting the Fast Transfer fee from Iris");
             let max_fee = standard
                 .calculate_fast_transfer_max_fee(amount, FAST_FEE_BUFFER_PERCENT)
                 .await?;
             println!("Fast max fee: {max_fee} atomic USDC units");
-            (
-                bridge_for(TransferMode::Fast { max_fee }),
-                PollingConfig::fast_transfer(),
-            )
+            bridge_for(TransferMode::Fast { max_fee })
         }
     };
 
@@ -163,7 +172,17 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
         .burn(amount, owner, route.source_usdc_address)
         .await?;
     println!("Burn submitted: {burn} ({})", tx_url(source_chain, burn));
+    let burn_only = checkpoint.is_some();
+    if let Some(file) = checkpoint {
+        restart::save_checkpoint(file, &route, owner, burn)?;
+    }
     confirm_source(&source, burn).await?;
+    if burn_only {
+        println!(
+            "Burn confirmed and checkpoint saved. Exiting without contacting Iris or minting."
+        );
+        return Ok(());
+    }
 
     println!("Polling Iris at {}", bridge.create_url(burn)?);
     let (message, attestation) = bridge.get_attestation(burn, polling).await?;
@@ -173,6 +192,37 @@ async fn validate(finality: FinalityThreshold) -> Result<(), FundedV2Error> {
         "PASSED: {destination_chain} reports receipt of the attested message for burn {burn}."
     );
     Ok(())
+}
+
+fn read_signer() -> Result<PrivateKeySigner, FundedV2Error> {
+    env::var("TESTNET_PRIVATE_KEY")
+        .map_err(|_| FundedV2Error::InvalidSigningKey)?
+        .parse()
+        .map_err(|_| FundedV2Error::InvalidSigningKey)
+}
+
+async fn connect_route(
+    route: &FundedV2Route,
+    owner: Address,
+    wallet: EthereumWallet,
+) -> Result<[impl Provider + Clone; 2], FundedV2Error> {
+    println!("Sender and recipient: {owner}");
+    println!("Source RPC: {}", redacted_rpc_url(&route.source_rpc_url));
+    println!(
+        "Destination RPC: {}",
+        redacted_rpc_url(&route.destination_rpc_url)
+    );
+    let source = provider(route.source_chain(), &route.source_rpc_url, wallet.clone());
+    let destination = provider(
+        route.destination_chain(),
+        &route.destination_rpc_url,
+        wallet,
+    );
+    tokio::try_join!(
+        check_network(&source, route.source_chain()),
+        check_network(&destination, route.destination_chain()),
+    )?;
+    Ok([source, destination])
 }
 
 fn provider(chain: NamedChain, url: &Url, wallet: EthereumWallet) -> impl Provider + Clone {
@@ -220,7 +270,10 @@ async fn balances(
     Ok((gas, usdc))
 }
 
-async fn confirm_source(provider: &impl Provider, tx_hash: TxHash) -> Result<(), FundedV2Error> {
+async fn confirm_source(
+    provider: &impl Provider,
+    tx_hash: TxHash,
+) -> Result<TransactionReceipt, FundedV2Error> {
     let receipt = PendingTransactionBuilder::new(provider.root().clone(), tx_hash)
         .with_timeout(Some(Duration::from_secs(180)))
         .get_receipt()
@@ -229,7 +282,7 @@ async fn confirm_source(provider: &impl Provider, tx_hash: TxHash) -> Result<(),
     if !receipt.status() {
         return Err(FundedV2Error::Reverted { tx_hash });
     }
-    Ok(())
+    Ok(receipt)
 }
 
 async fn relay_and_confirm<P: Provider + Clone>(
@@ -248,9 +301,16 @@ async fn relay_and_confirm<P: Provider + Clone>(
         ),
         MintResult::AlreadyRelayed => println!("Message already relayed"),
     }
+    confirm_destination(bridge, &message).await
+}
+
+async fn confirm_destination<P: Provider + Clone>(
+    bridge: &CctpV2Bridge<P>,
+    message: &[u8],
+) -> Result<(), FundedV2Error> {
     // A submission hash alone does not establish that the message was received.
     println!("Waiting for the destination to confirm receipt");
-    let wait = bridge.wait_for_receive_with_policy(&message, ReceiptPolling::Default);
+    let wait = bridge.wait_for_receive_with_policy(message, ReceiptPolling::Default);
     tokio::time::timeout(RECEIPT_TIMEOUT, wait)
         .await
         .map_err(|_| FundedV2Error::ReceiptDeadline)??;

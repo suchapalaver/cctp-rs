@@ -270,6 +270,27 @@ pub enum CctpError {
     #[error("MessageSent event not found in transaction logs: {tx_hash}")]
     MessageSentEventMissing { tx_hash: TxHash },
 
+    /// The requested receipt log is not a `MessageSent` event from the configured v2 transmitter.
+    #[error("CCTP v2 MessageSent not found at receipt log {index} in {tx_hash}")]
+    V2BurnLogMissing { tx_hash: TxHash, index: usize },
+
+    /// The receipt or attestation disagreed with the requested burn identity.
+    #[error(
+        "Source receipt or Iris message disagrees with the requested CCTP v2 burn in {tx_hash}"
+    )]
+    V2BurnIdentityMismatch { tx_hash: TxHash },
+
+    /// The log template or canonical nonce does not identify exactly one message.
+    #[error("Ambiguous CCTP v2 burn in {tx_hash}; use a known canonical nonce to resolve identical logs")]
+    AmbiguousV2Burn { tx_hash: TxHash },
+
+    /// The burn message was emitted for a source domain other than the configured one.
+    #[error("CCTP v2 message is from {actual}, expected bridge source {expected}")]
+    SourceDomainMismatch {
+        expected: DomainId,
+        actual: DomainId,
+    },
+
     #[error("Invalid configuration: {0}")]
     InvalidConfig(#[from] ConfigError),
 

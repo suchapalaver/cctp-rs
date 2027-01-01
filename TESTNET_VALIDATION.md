@@ -52,6 +52,40 @@ Only when ready to spend testnet tokens, enable submission for one invocation.
 EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation
 ```
 
+## Verify restart recovery in separate processes
+
+Run the read-only preflight above first. For Ethereum Sepolia → Base Sepolia,
+set `SOURCE_CHAIN=sepolia` and `DESTINATION_CHAIN=base-sepolia`. Keep the same
+route and RPC settings for all phases, and use the same wallet for `burn-only`
+and `resume`. `verify` reads the public wallet address from the checkpoint and
+does not require `TESTNET_PRIVATE_KEY`. Use a fresh checkpoint path:
+
+```sh
+# 1. Approve if needed, burn 1 testnet USDC, save the burn hash, and exit.
+EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation -- burn-only "$HOME/cctp-sepolia-burn.json"
+
+# 2. In a fresh process, recover that exact burn and wait for destination receipt.
+EXECUTE_TRANSFER=true cargo run --locked --example testnet_validation -- resume "$HOME/cctp-sepolia-burn.json"
+
+# 3. Replay recovery without a private key. Expect AlreadyRelayed.
+EXECUTE_TRANSFER=false cargo run --locked --example testnet_validation -- verify "$HOME/cctp-sepolia-burn.json"
+```
+
+The checkpoint contains the source/destination chain IDs, public wallet address,
+and original burn hash, not credentials. `burn-only` reserves it before any
+submission and refuses to overwrite it. It saves the hash before waiting for
+confirmation and does not contact Iris or mint. Both recovery phases read the
+source receipt, require a single `MessageSent` from the V2 transmitter, and
+use its exact receipt-log position. Neither phase approves or burns.
+
+If `resume` returned a mint hash but timed out waiting for settlement, check
+that mint or retry `verify` later. Do not rerun `burn-only` or blindly rerun
+`resume` while the first mint is pending. If the checkpoint is empty or a burn
+submission failed ambiguously, inspect the source wallet and transaction history
+before taking any action. A successful replay prints `AlreadyRelayed` and `PASSED`.
+A live run can pass even if a third party relays the message first; that does not
+verify that this wallet signed a destination mint.
+
 ## Interpret the result
 
 - The Fast example checks the global Iris allowance before approval and quotes
