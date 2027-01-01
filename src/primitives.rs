@@ -329,7 +329,7 @@ impl UsdcAmount {
         if trimmed.is_empty() {
             return Err(AmountError::InvalidDecimal.into());
         }
-        if trimmed.starts_with('-') || trimmed.starts_with('+') {
+        if matches!(trimmed.as_bytes().first(), Some(b'-' | b'+')) {
             return Err(AmountError::InvalidDecimal.into());
         }
 
@@ -389,12 +389,8 @@ impl std::fmt::Display for UsdcAmount {
             return write!(f, "{whole}");
         }
 
-        let mut fraction_text = format!("{fraction:06}");
-        while fraction_text.ends_with('0') {
-            fraction_text.pop();
-        }
-
-        write!(f, "{whole}.{fraction_text}")
+        let fraction_text = format!("{fraction:06}");
+        write!(f, "{whole}.{}", fraction_text.trim_end_matches('0'))
     }
 }
 

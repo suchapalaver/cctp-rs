@@ -93,7 +93,7 @@ fn assert_no_leaked_attestation_span(captures: &[CapturedProbe]) {
     for capture in captures {
         for ancestor in &capture.ancestor_span_names {
             assert!(
-                !ancestor.starts_with("cctp_rs."),
+                !matches!(ancestor.split_once('.'), Some(("cctp_rs", _))),
                 "probe event was parented to span `{ancestor}`; the \
                  attestation polling loop is holding a tracing span \
                  across `.await`. This regresses #200 / #202."

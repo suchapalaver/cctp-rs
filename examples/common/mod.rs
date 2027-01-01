@@ -422,6 +422,10 @@ mod tests {
     include!("../../tests/fixtures/attested_v2.rs");
 
     #[tokio::test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The security contract forbids credentials anywhere in the rendered diagnostic"
+    )]
     async fn network_failure_keeps_credentials_out_of_diagnostics() {
         let rpc = Asserter::new();
         rpc.push_failure_msg("provider rejected /v2/secret-token");

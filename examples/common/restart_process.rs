@@ -281,8 +281,8 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn run(&self, phase: &str, succeeds: bool, expected: &str) {
-        expect_exit(self.spawn(phase), succeeds, expected).await;
+    async fn run(&self, phase: &str, succeeds: bool) {
+        expect_exit(self.spawn(phase), succeeds).await;
     }
 
     async fn resume_waiting_at(&self, milestone: &str, reached: impl Fn() -> bool) -> Child {
@@ -316,8 +316,8 @@ impl Fixture {
     }
 
     async fn burn_once(&self) {
-        self.run("burn-only", true, "Burn confirmed and checkpoint saved")
-            .await;
+        self.run("burn-only", true).await;
+        self.assert_sends(1, 0).await;
         assert!(self.iris.received_requests().await.unwrap().is_empty());
     }
 
@@ -330,25 +330,37 @@ impl Fixture {
             ("source", &self.source, source_sends),
             ("destination", &self.dest, destination_sends),
         ] {
-            let sends = server
-                .received_requests()
-                .await
-                .unwrap()
-                .into_iter()
-                .filter(|req| {
-                    req.body_json::<Value>().is_ok_and(|req| {
-                        req["method"]
-                            .as_str()
-                            .is_some_and(|method| method.starts_with("eth_send"))
-                    })
-                })
-                .count();
+            let sends = rpc_count(server, |method| {
+                matches!(
+                    method,
+                    "eth_sendRawTransaction"
+                        | "eth_sendRawTransactionSync"
+                        | "eth_sendRawTransactionConditional"
+                        | "eth_sendTransaction"
+                        | "eth_sendTransactionSync"
+                )
+            })
+            .await;
             assert_eq!(sends, expected, "{chain} RPC write count");
         }
     }
 }
 
-async fn expect_exit(mut child: Child, succeeds: bool, expected: &str) {
+async fn rpc_count(server: &MockServer, matches: impl Fn(&str) -> bool) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request
+                .body_json::<Value>()
+                .is_ok_and(|body| body["method"].as_str().is_some_and(&matches))
+        })
+        .count()
+}
+
+async fn expect_exit(mut child: Child, succeeds: bool) {
     let done = wait_until(|| child.try_wait().unwrap().is_some()).await;
     if !done {
         let _ = child.kill();
@@ -356,8 +368,7 @@ async fn expect_exit(mut child: Child, succeeds: bool, expected: &str) {
     let output = child.wait_with_output().unwrap();
     let text = output_text(&output);
     assert!(done, "child timed out: {text}");
-    assert_eq!(output.status.success(), succeeds, "{text}");
-    assert!(text.contains(expected), "{text}");
+    assert_eq!(output.status.code(), Some(i32::from(!succeeds)), "{text}");
 }
 
 async fn wait_until(mut ready: impl FnMut() -> bool) -> bool {
@@ -389,13 +400,13 @@ async fn restart_tracks_pending_mint_without_resending() {
     fixture.burn_once().await;
     fixture.interrupt_after_hash_saved().await;
 
-    fixture
-        .run("resume", false, "is pending or not visible")
-        .await;
-    fixture.receipt_status.store(REVERTED, Ordering::Relaxed);
-    fixture
-        .run("resume", false, "reverted; no automatic resubmission")
-        .await;
+    for state in [PENDING, REVERTED] {
+        fixture.receipt_status.store(state, Ordering::Relaxed);
+        let is_receipt = |method: &str| method == "eth_getTransactionReceipt";
+        let before = rpc_count(&fixture.dest, is_receipt).await;
+        fixture.run("resume", false).await;
+        assert_eq!(rpc_count(&fixture.dest, is_receipt).await, before + 1);
+    }
     fixture.receipt_status.store(INCLUDED, Ordering::Relaxed);
     let reads_before = fixture.nonce_reads.load(Ordering::Relaxed);
     // A successful receipt is not settlement: the process must still be polling the unused nonce.
@@ -405,9 +416,13 @@ async fn restart_tracks_pending_mint_without_resending() {
         })
         .await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
-    expect_exit(waiting, true, "PASSED").await;
-    fixture.run("resume", true, "AlreadyRelayed").await;
-    fixture.run("verify", true, "AlreadyRelayed").await;
+    expect_exit(waiting, true).await;
+    assert!(
+        fixture.nonce_reads.load(Ordering::Relaxed) > reads_before + 2,
+        "wait must observe a used nonce before succeeding"
+    );
+    fixture.run("resume", true).await;
+    fixture.run("verify", true).await;
     fixture.assert_one_send_per_chain().await;
 }
 
@@ -423,12 +438,12 @@ async fn restart_can_retry_a_failure_known_to_precede_broadcast(#[case] estimate
     } else {
         fixture.fail_nonce_read.store(2, Ordering::Relaxed);
     }
-    let expected = if estimate {
-        "could not prepare the destination mint; no mint was submitted"
+    fixture.run("resume", false).await;
+    if estimate {
+        assert!(rpc_count(&fixture.dest, |method| method == "eth_estimateGas").await > 0);
     } else {
-        "Contract call failed"
-    };
-    fixture.run("resume", false, expected).await;
+        assert_eq!(fixture.nonce_reads.load(Ordering::Relaxed), 2);
+    }
     assert!(fixture.received_mint.lock().unwrap().is_none());
     assert!(
         !fixture.home.path().join("burn.json.mint").exists(),
@@ -448,9 +463,7 @@ async fn restart_does_not_retry_an_ambiguous_submission(#[case] reply: MintReply
     let fixture = Fixture::new(reply).await;
     fixture.burn_once().await;
     for _ in 0..2 {
-        fixture
-            .run("resume", false, "mint submission outcome unknown")
-            .await;
+        fixture.run("resume", false).await;
     }
     assert!(fs::read(fixture.home.path().join("burn.json.mint"))
         .unwrap()
@@ -462,8 +475,9 @@ async fn restart_does_not_retry_an_ambiguous_submission(#[case] reply: MintReply
 async fn failed_send_can_only_be_overruled_by_observed_receipt() {
     let fixture = Fixture::new(MintReply::RelayerWins).await;
     fixture.burn_once().await;
-    fixture.run("resume", true, "AlreadyRelayed").await;
-    fixture.run("verify", true, "AlreadyRelayed").await;
+    fixture.run("resume", true).await;
+    assert!(fixture.nonce_reads.load(Ordering::Relaxed) >= 3);
+    fixture.run("verify", true).await;
     fixture.assert_one_send_per_chain().await;
 }
 
@@ -471,7 +485,8 @@ async fn failed_send_can_only_be_overruled_by_observed_receipt() {
 async fn relayer_winning_during_preparation_does_not_arm_or_send() {
     let fixture = Fixture::new(MintReply::RelayerWinsDuringEstimate).await;
     fixture.burn_once().await;
-    fixture.run("resume", true, "AlreadyRelayed").await;
+    fixture.run("resume", true).await;
+    assert!(fixture.nonce_reads.load(Ordering::Relaxed) >= 2);
     assert!(!fixture.home.path().join("burn.json.mint").exists());
     fixture.assert_sends(1, 0).await;
 }
@@ -481,9 +496,7 @@ async fn orphaned_mint_journal_blocks_a_new_burn() {
     let fixture = Fixture::new(MintReply::Hash).await;
     let journal = fixture.home.path().join("burn.json.mint");
     fs::write(&journal, b"old attempt").unwrap();
-    fixture
-        .run("burn-only", false, "a mint journal already exists")
-        .await;
+    fixture.run("burn-only", false).await;
     assert_eq!(fs::read(journal).unwrap(), b"old attempt");
     assert!(!fixture.home.path().join("burn.json").exists());
     fixture.assert_sends(0, 0).await;
@@ -493,20 +506,13 @@ async fn orphaned_mint_journal_blocks_a_new_burn() {
 async fn verify_unused_nonce_does_not_prepare_or_submit() {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
-    fixture
-        .run("verify", false, "destination has not confirmed receipt")
-        .await;
+    fixture.run("verify", false).await;
+    assert!(fixture.nonce_reads.load(Ordering::Relaxed) > 0);
     assert!(!fixture.home.path().join("burn.json.mint").exists());
-    assert!(!fixture
-        .dest
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .any(|req| {
-            req.body_json::<Value>()
-                .is_ok_and(|req| req["method"] == "eth_estimateGas")
-        }));
+    assert_eq!(
+        rpc_count(&fixture.dest, |method| method == "eth_estimateGas").await,
+        0
+    );
     fixture.assert_sends(1, 0).await;
 }
 
@@ -523,10 +529,8 @@ async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
         .unwrap()
         .is_empty());
 
-    fixture
-        .run("resume", false, "mint submission outcome unknown")
-        .await;
+    fixture.run("resume", false).await;
     fixture.nonce_used.store(true, Ordering::Relaxed);
-    fixture.run("verify", true, "AlreadyRelayed").await;
+    fixture.run("verify", true).await;
     fixture.assert_one_send_per_chain().await;
 }

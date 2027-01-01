@@ -368,7 +368,7 @@ impl<P: Provider<Ethereum> + Clone> Cctp<P> {
     /// # fn example(bridge: &Cctp<impl alloy_provider::Provider<alloy_network::Ethereum> + Clone>) {
     /// let hash = FixedBytes::from([0u8; 32]);
     /// let url = bridge.create_url(hash).unwrap();
-    /// assert!(url.as_str().contains("/v1/attestations/0x"));
+    /// assert_eq!(url.path(), format!("/v1/attestations/{hash}"));
     /// # }
     /// ```
     ///
@@ -429,7 +429,6 @@ impl<P: Provider<Ethereum> + Clone> CctpBridge for Cctp<P> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::config::{IRIS_API, IRIS_API_SANDBOX};
     use super::*;
     use alloy_chains::NamedChain;
     use alloy_primitives::{Address, FixedBytes};
@@ -579,10 +578,8 @@ mod tests {
             .build();
 
         let mainnet_url = mainnet_bridge.create_url(FixedBytes::ZERO).unwrap();
-        assert!(
-            mainnet_url.as_str().starts_with(IRIS_API),
-            "Mainnet should use production Iris API"
-        );
+        assert_eq!(mainnet_url.scheme(), "https");
+        assert_eq!(mainnet_url.host_str(), Some("iris-api.circle.com"));
 
         // Testnet should use sandbox API
         let testnet_bridge = Cctp::builder()
@@ -594,9 +591,7 @@ mod tests {
             .build();
 
         let testnet_url = testnet_bridge.create_url(FixedBytes::ZERO).unwrap();
-        assert!(
-            testnet_url.as_str().starts_with(IRIS_API_SANDBOX),
-            "Testnet should use sandbox Iris API"
-        );
+        assert_eq!(testnet_url.scheme(), "https");
+        assert_eq!(testnet_url.host_str(), Some("iris-api-sandbox.circle.com"));
     }
 }

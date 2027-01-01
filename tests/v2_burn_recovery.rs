@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use alloy_chains::NamedChain;
+use alloy_json_rpc::RpcError;
 use alloy_network::Ethereum;
 use alloy_primitives::{hex, keccak256, Address, Bloom, Bytes, TxHash, B256};
 use alloy_provider::{Provider, ProviderBuilder};
@@ -244,7 +245,12 @@ async fn resumes_exact_log_over_http_and_json_rpc(#[case] scenario: Scenario) {
         }
         Scenario::RaceWon => assert_eq!(result.unwrap(), MintResult::AlreadyRelayed),
         Scenario::StillUnused | Scenario::RecheckFailed => {
-            assert!(result.unwrap_err().to_string().contains(send_error))
+            let error = result.unwrap_err();
+            assert!(
+                matches!(&error, CctpError::Rpc(RpcError::ErrorResp(payload))
+                    if payload.code == -32000 && payload.message == send_error),
+                "expected the original RPC submission error, got {error:?}"
+            );
         }
     }
 

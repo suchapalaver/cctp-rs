@@ -25,6 +25,24 @@ Serializing the SDK type to build both fixtures could hide a wire mismatch.
 Share a fixture when multiple tests need the same larger payload or its
 provenance matters.
 
+## Test behavior, not diagnostic prose
+
+Use a typed error and its fields for library failures. In subprocess tests,
+check the exit code and observable effects (RPC requests, writes, or saved
+files). Keep stdout and stderr in assertion messages for debugging; don't
+use fragments of their prose to identify outcomes. For URLs, inspect the
+scheme, host, path and query instead of searching the serialized URL.
+
+The required Clippy check rejects `str::contains`, `str::starts_with`, and
+`str::ends_with` via `clippy.toml`, including on `String` and across multiline
+assertions. Collection membership such as `Vec::contains` is unaffected.
+An actual text contract (for example, a credential must not appear anywhere
+in a diagnostic) or intentional production text parsing can use a narrowly
+scoped `#[expect(clippy::disallowed_methods, reason = "...")]`. Prefer exact
+comparisons or snapshots for documented display formats. Don't work around
+the lint with a regex or another spelling of a substring check on prose: the
+compiler guard covers the named methods, not every equivalent expression.
+
 ## Make property failures reproducible
 
 Follow the [fee properties](src/protocol/amount_fee_properties.rs) and
