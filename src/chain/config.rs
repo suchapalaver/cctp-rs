@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2025 Semiotic AI, Inc.
+// SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
 
@@ -23,7 +24,10 @@ use super::addresses::{
     UNICHAIN_CCTP_V1_MESSAGE_TRANSMITTER, UNICHAIN_CCTP_V1_TOKEN_MESSENGER,
 };
 
-/// Trait for chains that support CCTP bridging
+/// Historical V1 configuration for inspecting existing burns.
+///
+/// [Circle retired V1 burns](https://developers.circle.com/cctp/migration-from-v1-to-v2)
+/// on all EVM chains. Use [`crate::CctpV2Route`] for new transfers.
 pub trait CctpV1 {
     /// The average time to confirmation of the chain, according to the CCTP docs: <https://developers.circle.com/stablecoins/required-block-confirmations>
     fn confirmation_average_time_seconds(&self) -> Result<u64>;
@@ -34,7 +38,10 @@ pub trait CctpV1 {
     /// The address of the `MessageTransmitter` contract on the chain
     fn message_transmitter_address(&self) -> Result<Address>;
 
-    /// Check if the chain is supported for CCTP
+    /// Whether the SDK supports new V1 burns on this chain.
+    ///
+    /// Always false for [`NamedChain`]. For existing burns, query the relevant
+    /// address or domain directly and handle its result independently.
     fn is_supported(&self) -> bool;
 }
 
@@ -52,8 +59,8 @@ impl CctpV1 for NamedChain {
             _ => {
                 spans::record_error_with_context(
                     "UnsupportedChain",
-                    &format!("Chain {self} is not supported for CCTP"),
-                    Some("Only Mainnet, Arbitrum, Base, Optimism, Unichain, Avalanche, Polygon and their testnets are supported"),
+                    &format!("No historical V1 confirmation time for {self}"),
+                    Some("Use CCTP V2 for new transfers"),
                 );
                 error!(
                     chain = ?self,
@@ -154,24 +161,8 @@ impl CctpV1 for NamedChain {
     }
 
     fn is_supported(&self) -> bool {
-        use NamedChain::*;
-
-        matches!(
-            self,
-            Mainnet
-                | Arbitrum
-                | Base
-                | Optimism
-                | Unichain
-                | Avalanche
-                | Polygon
-                | Sepolia
-                | ArbitrumSepolia
-                | AvalancheFuji
-                | BaseSepolia
-                | OptimismSepolia
-                | PolygonAmoy
-        )
+        // The only exception to V1 retirement is Noble, outside the EVM SDK.
+        false
     }
 }
 
@@ -181,24 +172,11 @@ mod tests {
     use alloy_chains::NamedChain;
     use rstest::rstest;
 
-    #[rstest]
-    #[case(NamedChain::Mainnet, true)]
-    #[case(NamedChain::Arbitrum, true)]
-    #[case(NamedChain::Base, true)]
-    #[case(NamedChain::Optimism, true)]
-    #[case(NamedChain::Unichain, true)]
-    #[case(NamedChain::Avalanche, true)]
-    #[case(NamedChain::Polygon, true)]
-    #[case(NamedChain::Sepolia, true)]
-    #[case(NamedChain::ArbitrumSepolia, true)]
-    #[case(NamedChain::AvalancheFuji, true)]
-    #[case(NamedChain::BaseSepolia, true)]
-    #[case(NamedChain::OptimismSepolia, true)]
-    #[case(NamedChain::PolygonAmoy, true)]
-    #[case(NamedChain::BinanceSmartChain, false)]
-    #[case(NamedChain::Fantom, false)]
-    fn test_is_supported(#[case] chain: NamedChain, #[case] expected: bool) {
-        assert_eq!(chain.is_supported(), expected);
+    #[test]
+    fn no_evm_chain_is_eligible_for_new_v1_burns() {
+        for chain in NamedChain::VARIANTS {
+            assert!(!chain.is_supported(), "unexpected V1 burn route on {chain}");
+        }
     }
 
     #[rstest]
