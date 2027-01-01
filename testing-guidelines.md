@@ -27,6 +27,10 @@ provenance matters.
 
 ## Test behavior, not diagnostic prose
 
+Use types for commands, states, and outcomes in test helpers. Convert to text
+at the CLI or wire boundary so the test still exercises the real parser.
+Assert on text only when the text itself is the contract.
+
 Use a typed error and its fields for library failures. In subprocess tests,
 check the exit code and observable effects (RPC requests, writes, or saved
 files). Keep stdout and stderr in assertion messages for debugging; don't
