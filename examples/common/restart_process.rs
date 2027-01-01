@@ -61,6 +61,8 @@ enum Outcome {
     SubmissionUnknown,
     PreparationFailed,
     ContractFailed,
+    CheckpointExistsOrUnavailable,
+    CheckpointUnreadable,
     JournalExists,
     JournalUnavailable,
     WrongDestinationNetwork,
@@ -82,6 +84,8 @@ impl From<&Result<(), FundedV2Error>> for Outcome {
             Err(FundedV2Error::MintSubmissionUnknown) => Self::SubmissionUnknown,
             Err(FundedV2Error::MintPreparationFailed) => Self::PreparationFailed,
             Err(FundedV2Error::Cctp(CctpError::Contract(_))) => Self::ContractFailed,
+            Err(FundedV2Error::CheckpointCreate) => Self::CheckpointExistsOrUnavailable,
+            Err(FundedV2Error::CheckpointRead) => Self::CheckpointUnreadable,
             Err(FundedV2Error::CheckpointMintJournalExists) => Self::JournalExists,
             Err(FundedV2Error::MintJournalUnavailable) => Self::JournalUnavailable,
             Err(FundedV2Error::WrongNetwork {
@@ -164,6 +168,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(mint_reply: MintReply) -> Self {
+        Self::with_delayed_burn_reply(mint_reply, None).await
+    }
+
+    async fn with_delayed_burn_reply(
+        mint_reply: MintReply,
+        burn_accepted: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let (source, dest, iris) = tokio::join!(
             MockServer::start(),
@@ -210,6 +221,7 @@ impl Fixture {
             let invalid_nonce_status = invalid_nonce_status.clone();
             let fail_estimate = fail_estimate.clone();
             let received_mint = received_mint.clone();
+            let burn_accepted = burn_accepted.clone();
             Mock::given(method("POST")).and(path("/")).respond_with(move |request: &Request| {
                 let req: Value = request.body_json().unwrap();
                 let rpc_error = |message: &str| ResponseTemplate::new(200).set_body_json(json!({
@@ -277,6 +289,11 @@ impl Fixture {
                                 mintRecipient: owner.into_word(), burnToken: ETHEREUM_SEPOLIA_USDC_ADDRESS,
                                 destinationCaller: B256::ZERO, maxFee: U256::ZERO, minFinalityThreshold: 2000,
                             }.abi_encode());
+                            if burn_accepted.as_ref().is_some_and(|accepted| !accepted.swap(true, Ordering::Relaxed)) {
+                                return ResponseTemplate::new(200)
+                                    .set_delay(TIMEOUT * 3)
+                                    .set_body_json(json!({"jsonrpc":"2.0", "id":req["id"], "result": BURN}));
+                            }
                             json!(BURN)
                         } else {
                             assert_eq!(tx.to(), Some(TRANSMITTER));
@@ -401,26 +418,34 @@ impl Fixture {
         );
     }
 
-    async fn resume_waiting_at(&self, milestone: &str, reached: impl Fn() -> bool) -> Child {
-        let mut child = self.spawn("resume");
+    async fn child_waiting_at(
+        &self,
+        phase: &str,
+        milestone: &str,
+        reached: impl Fn() -> bool,
+    ) -> Child {
+        let mut child = self.spawn(phase);
         let done = wait_until(|| child.try_wait().unwrap().is_some() || reached()).await;
         if done && child.try_wait().unwrap().is_none() && reached() {
             return child;
         }
         let _ = child.kill();
         let output = child.wait_with_output().unwrap();
-        panic!("resume did not reach {milestone}: {}", output_text(&output));
+        panic!(
+            "{phase} did not reach {milestone}: {}",
+            output_text(&output)
+        );
     }
 
-    async fn interrupt_resume_at(&self, milestone: &str, reached: impl Fn() -> bool) {
-        let mut child = self.resume_waiting_at(milestone, reached).await;
+    async fn interrupt_at(&self, phase: &str, milestone: &str, reached: impl Fn() -> bool) {
+        let mut child = self.child_waiting_at(phase, milestone, reached).await;
         child.kill().unwrap();
         child.wait().unwrap();
     }
 
     async fn interrupt_after_hash_saved(&self) {
         let journal = self.home.path().join("burn.json.mint");
-        self.interrupt_resume_at("recorded mint hash", || {
+        self.interrupt_at("resume", "recorded mint hash", || {
             let Some(mint) = *self.received_mint.lock().unwrap() else {
                 return false;
             };
@@ -808,7 +833,7 @@ async fn restart_tracks_pending_mint_without_resending() {
     let reads_before = fixture.nonce_reads.load(Ordering::Relaxed);
     // A successful receipt is not settlement: the process must still be polling the unused nonce.
     let waiting = fixture
-        .resume_waiting_at("nonce polling after a successful receipt", || {
+        .child_waiting_at("resume", "nonce polling after a successful receipt", || {
             fixture.nonce_reads.load(Ordering::Relaxed) >= reads_before + 2
         })
         .await;
@@ -1028,11 +1053,38 @@ async fn verify_unused_nonce_does_not_prepare_or_submit() {
 }
 
 #[tokio::test]
+async fn restart_does_not_reburn_when_process_dies_before_the_source_reply() {
+    let burn_accepted = Arc::new(AtomicBool::new(false));
+    let fixture =
+        Fixture::with_delayed_burn_reply(MintReply::Hash, Some(burn_accepted.clone())).await;
+    fixture
+        .interrupt_at("burn-only", "validated source burn at the RPC", || {
+            burn_accepted.load(Ordering::Relaxed)
+        })
+        .await;
+    let reserved = saved_files(fixture.home.path());
+    assert_eq!(
+        reserved,
+        BTreeMap::from([(PathBuf::from("burn.json"), vec![])])
+    );
+    fixture.assert_sends(1, 0).await;
+
+    let retry = collect_child(fixture.spawn("burn-only")).await;
+    fixture.assert_sends(1, 0).await;
+    assert_eq!(saved_files(fixture.home.path()), reserved);
+    assert_outcome(&retry, Outcome::CheckpointExistsOrUnavailable);
+    fixture.run("resume", Outcome::CheckpointUnreadable).await;
+    assert_eq!(saved_files(fixture.home.path()), reserved);
+    fixture.assert_sends(1, 0).await;
+    assert!(fixture.iris.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn restart_does_not_resend_when_process_dies_before_the_mint_reply() {
     let fixture = Fixture::new(MintReply::DelayedHash).await;
     fixture.burn_once().await;
     fixture
-        .interrupt_resume_at("validated mint request at the RPC", || {
+        .interrupt_at("resume", "validated mint request at the RPC", || {
             fixture.received_mint.lock().unwrap().is_some()
         })
         .await;
