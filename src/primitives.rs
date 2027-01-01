@@ -140,10 +140,8 @@ impl From<RestrictedDestinationCaller> for FixedBytes<32> {
 
 /// CCTP transfer asset modeled by the SDK.
 ///
-/// `CctpV2Bridge` still exposes raw token-address methods for direct contract
-/// workflows. Use this enum with the asset-aware helpers when applications want
-/// the SDK to validate that the selected token is a Circle-supported CCTP asset
-/// for the route before a burn transaction is submitted.
+/// Use USDC for bridge transactions. Address and route metadata may also
+/// exist for assets that require a separate transfer service.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Hash, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[non_exhaustive]
@@ -151,7 +149,8 @@ pub enum CctpTransferAsset {
     /// Circle USD Coin.
     #[default]
     Usdc,
-    /// Circle Euro Coin / EURC.
+    /// Euro Coin / EURC. Use for metadata only. Transfers require Circle's
+    /// separate [non-USDC service](https://developers.circle.com/cctp/expanded-assets).
     Eurc,
     /// Circle US Yield Coin.
     Usyc,
@@ -168,7 +167,7 @@ impl CctpTransferAsset {
         }
     }
 
-    /// Returns true when this asset is configured for the given bridge chain.
+    /// Returns true for configured asset metadata. EURC execution remains disabled.
     ///
     /// This is the bridge SDK support boundary, not Circle's full protocol
     /// domain table. In particular, USYC is not enabled here because Circle's
@@ -201,13 +200,15 @@ impl CctpTransferAsset {
             Self::Usdc => usdc_evm_token_address(chain).ok_or_else(|| {
                 unsupported_asset_chain(self, chain, "USDC is not configured for this bridge chain")
             }),
-            Self::Eurc => eurc_evm_token_address(chain).ok_or_else(|| {
-                unsupported_asset_chain(
-                    self,
-                    chain,
-                    "EURC CCTP is currently modeled only for Ethereum and Base",
-                )
-            }),
+            Self::Eurc => addresses::known_eurc_address(chain)
+                .filter(|_| self.is_supported_on_v2_bridge_chain(chain))
+                .ok_or_else(|| {
+                    unsupported_asset_chain(
+                        self,
+                        chain,
+                        "EURC CCTP is currently modeled only for Ethereum and Base",
+                    )
+                }),
             Self::Usyc => Err(unsupported_asset_chain(
                 self,
                 chain,
@@ -216,7 +217,7 @@ impl CctpTransferAsset {
         }
     }
 
-    /// Validates that this asset is supported for the route.
+    /// Checks whether the SDK models this asset on the route for metadata lookup.
     ///
     /// # Errors
     ///
@@ -285,7 +286,7 @@ impl CctpTransferAsset {
         match self {
             Self::Usdc => "USDC fee endpoint is expected to be available",
             Self::Eurc => {
-                "Circle's public Iris fee API is still documented as USDC-only for burn fee lookups"
+                "EURC requires a separate non-USDC quote that this SDK does not implement"
             }
             Self::Usyc => "Circle's public Iris fee API does not publish a USYC burn fee endpoint",
         }
@@ -491,7 +492,10 @@ impl CctpV2Route {
         })
     }
 
-    /// Validates and creates a CCTP v2 route for a specific transfer asset.
+    /// Validates a route against the SDK's asset metadata.
+    ///
+    /// An EURC route permits address lookup only. It does not establish
+    /// executable support through the USDC messenger.
     ///
     /// This keeps route validation and asset support validation at the same API
     /// boundary. For example, `USDC` is available on all bridge-supported v2
@@ -529,7 +533,7 @@ impl CctpV2Route {
         self.destination.cctp_v2_domain_id()
     }
 
-    /// Validates that the route supports the selected transfer asset.
+    /// Checks the route against the asset metadata. See [`Self::for_asset`].
     pub fn validate_asset(self, asset: CctpTransferAsset) -> Result<()> {
         asset.validate_v2_route(self)
     }
@@ -591,16 +595,6 @@ fn usdc_evm_token_address(chain: NamedChain) -> Option<Address> {
         NamedChain::CronosTestnet => addresses::CRONOS_TESTNET_USDC_ADDRESS,
         NamedChain::Plasma => addresses::PLASMA_USDC_ADDRESS,
         NamedChain::PlasmaTestnet => addresses::PLASMA_TESTNET_USDC_ADDRESS,
-        _ => return None,
-    })
-}
-
-fn eurc_evm_token_address(chain: NamedChain) -> Option<Address> {
-    Some(match chain {
-        NamedChain::Mainnet => addresses::ETHEREUM_EURC_ADDRESS,
-        NamedChain::Sepolia => addresses::ETHEREUM_SEPOLIA_EURC_ADDRESS,
-        NamedChain::Base => addresses::BASE_EURC_ADDRESS,
-        NamedChain::BaseSepolia => addresses::BASE_SEPOLIA_EURC_ADDRESS,
         _ => return None,
     })
 }
@@ -860,7 +854,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unannounced_eurc_bridge_routes() {
+    fn rejects_unmodeled_eurc_bridge_routes() {
         let err = CctpV2Route::for_asset(
             NamedChain::Mainnet,
             NamedChain::Linea,

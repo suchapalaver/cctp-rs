@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2025 Semiotic AI, Inc.
+// SPDX-FileCopyrightText: 2027 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
 //! `TokenMessenger` contract bindings and wrapper
@@ -39,7 +40,7 @@ impl<P: Provider<Ethereum>> TokenMessengerContract<P> {
 
     /// Create the call builder for the `depositForBurn` function.
     ///
-    /// Most users will want to use the `deposit_for_burn_transaction` function instead.
+    /// Circle retired V1 EVM burns. Do not submit this request.
     pub fn deposit_for_burn_call_builder(
         &self,
         from_address: Address,
@@ -60,7 +61,7 @@ impl<P: Provider<Ethereum>> TokenMessengerContract<P> {
 
     /// Create the transaction request for the `depositForBurn` function.
     ///
-    /// Most users will want to use this function instead of the `deposit_for_burn_call_builder` function.
+    /// Circle retired V1 EVM burns. Do not submit this request.
     pub fn deposit_for_burn_transaction(
         &self,
         from_address: Address,

@@ -13,8 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use alloy_chains::NamedChain;
-use alloy_primitives::Address;
-use cctp_rs::{CctpTransferAsset, CctpV2, DomainId};
+use alloy_primitives::{address, Address, U256};
+use alloy_provider::ProviderBuilder;
+use cctp_rs::{CctpError, CctpTransferAsset, CctpV2, CctpV2Bridge, DomainId};
 use serde::Deserialize;
 
 const AUTHORITY_JSON: &str = include_str!("../scripts/fixtures/circle_cctp_protocol_snapshot.json");
@@ -483,6 +484,62 @@ fn check_rust_network(authority: &AuthoritySnapshot, network: &AuthorityNetwork)
             network.key
         );
     }
+}
+
+#[tokio::test]
+async fn bridge_rejects_raw_eurc_approvals_on_every_known_source() {
+    let snapshot = authority();
+    for network in snapshot.sdk_networks.iter().filter(|n| n.bridge_supported) {
+        let table = &snapshot.address_tables[&format!("eurc_{}", network.environment)];
+        let Some(row) = table
+            .iter()
+            .find(|row| Some(row.blockchain.as_str()) == network.token_name.as_deref())
+        else {
+            continue;
+        };
+        assert_eurc_rejected(
+            named_chain(&network.key),
+            Address::from_str(&row.address).expect("EURC address"),
+        )
+        .await;
+    }
+
+    // Iris sandbox domain 2 is absent from the stablecoin address guide.
+    assert_eurc_rejected(
+        NamedChain::OptimismSepolia,
+        address!("a50ecd01f4ae5f83fb3ff4122f41eba14cb24e32"),
+    )
+    .await;
+}
+
+async fn assert_eurc_rejected(source: NamedChain, token: Address) {
+    let destination = match source {
+        NamedChain::Mainnet => NamedChain::Base,
+        NamedChain::Sepolia => NamedChain::BaseSepolia,
+        chain if chain.is_testnet() => NamedChain::Sepolia,
+        _ => NamedChain::Mainnet,
+    };
+    let provider = ProviderBuilder::new()
+        .disable_recommended_fillers()
+        .connect_mocked_client(Default::default());
+    let bridge = CctpV2Bridge::builder()
+        .source_chain(source)
+        .destination_chain(destination)
+        .source_provider(provider.clone())
+        .destination_provider(provider)
+        .recipient(Address::ZERO)
+        .build();
+    let result = bridge.approve(token, Address::ZERO, U256::from(1)).await;
+    assert!(
+        matches!(
+            result,
+            Err(CctpError::UnsupportedAssetRoute {
+                asset: CctpTransferAsset::Eurc,
+                ..
+            })
+        ),
+        "{source} {token}: {result:?}"
+    );
 }
 
 fn authority_address(

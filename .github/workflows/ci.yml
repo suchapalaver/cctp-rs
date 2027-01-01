@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, maintenance/9.1]
 
 env:
   CARGO_TERM_COLOR: always

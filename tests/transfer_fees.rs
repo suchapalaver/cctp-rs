@@ -277,7 +277,7 @@ async fn fetches_fast_transfer_allowance() {
 }
 
 #[tokio::test]
-async fn eurc_fee_lookup_reports_unpublished_endpoint_for_supported_route() {
+async fn eurc_fee_lookup_rejects_usdc_quote_api_before_http() {
     let server = MockServer::start().await;
     let api_override = Url::parse(&server.uri()).expect("wiremock URI parses as Url");
     let bridge = bridge_for_route(api_override, NamedChain::Mainnet, NamedChain::Base);
@@ -285,7 +285,12 @@ async fn eurc_fee_lookup_reports_unpublished_endpoint_for_supported_route() {
     let err = bridge
         .get_transfer_fees_for_asset(CctpTransferAsset::Eurc)
         .await
-        .expect_err("Circle has not published an EURC fee endpoint yet");
+        .expect_err("EURC requires a different quote API");
+    assert!(server
+        .received_requests()
+        .await
+        .expect("recording enabled")
+        .is_empty());
 
     assert!(matches!(
         err,
@@ -299,7 +304,7 @@ async fn eurc_fee_lookup_reports_unpublished_endpoint_for_supported_route() {
 }
 
 #[test]
-fn eurc_fee_url_rejects_unannounced_asset_route() {
+fn eurc_fee_url_rejects_unmodeled_asset_route() {
     let bridge = bridge(Url::parse("https://iris-api.circle.com").expect("valid URL"));
     let err = bridge
         .create_transfer_fees_url_for_asset(CctpTransferAsset::Eurc)

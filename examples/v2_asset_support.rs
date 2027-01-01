@@ -37,18 +37,18 @@ fn main() -> Result<(), CctpError> {
         CctpTransferAsset::Eurc,
     )?;
     println!(
-        "EURC source token on {}: {}",
+        "EURC metadata only (transfers unsupported) on {}: {}",
         eurc_route.source_chain(),
         eurc_route.source_token_address(CctpTransferAsset::Eurc)?
     );
 
-    let unannounced_eurc_route = CctpV2Route::for_asset(
+    let unmodeled_eurc_route = CctpV2Route::for_asset(
         NamedChain::Mainnet,
         NamedChain::Avalanche,
         CctpTransferAsset::Eurc,
     )
     .expect_err("EURC is modeled only for Ethereum <-> Base CCTP routes");
-    println!("Rejected unannounced EURC route: {unannounced_eurc_route}");
+    println!("Rejected unmodeled EURC route: {unmodeled_eurc_route}");
 
     let usyc_route = CctpV2Route::for_asset(
         NamedChain::Mainnet,

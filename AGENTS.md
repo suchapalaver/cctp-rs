@@ -8,15 +8,12 @@ agent-facing file; `CLAUDE.md` points here.
 A Rust SDK for Circle's Cross-Chain Transfer Protocol (CCTP) with two
 layers that have different coverage:
 
-- **Bridge SDK** (`CctpV2Bridge`, `Cctp`, `CctpV1` / `CctpV2` traits) —
-  burns modeled CCTP assets and relays attestations end-to-end.
-  Source/destination chains must return `true` from
-  `NamedChain::supports_cctp_v2()` (v2) or `CctpV1::is_supported()`
-  (v1). Current coverage: USDC across 21 v2-capable mainnet chain families
+- **Bridge SDK** (`CctpV2Bridge` and the `CctpV2` trait) burns modeled assets
+  and relays attestations. Both chains must support V2 according to
+  `NamedChain::supports_cctp_v2()`. USDC covers 21 v2-capable mainnet chain families
   and 21 testnet networks (7 v1 families plus 14 v2-only families: Linea,
   Sonic, Sei, HyperEVM, World Chain, Monad, XDC, Ink, Plume, Arc, Injective,
-  Pharos, Cronos, and Plasma), plus EURC on Circle's initial Ethereum <-> Base
-  routes.
+  Pharos, Cronos, and Plasma). EURC support is limited to address metadata.
 - **Protocol parser** (`DomainId`, `ParsedV2Message`,
   `ParsedV2MessageSummary`) — recognizes all 31 domain IDs in Circle's
   current CCTP domain table, including non-EVM domains (Solana, Sui,
@@ -24,8 +21,9 @@ layers that have different coverage:
   can route to or from a given domain; see the README's
   "CCTP domain route-support matrix" for the parse-only decisions.
 
-Supports both CCTP v1 (legacy) and v2 (current, fast transfers with
-sub-30s settlement).
+[V1 EVM burns are retired](README.md#cctp-v1-legacy). `CctpV1::is_supported()`
+in this patch line reports historical configuration only. Preserve historical lookups for
+existing burns. Never recommend a new V1 approval or burn.
 
 The Lean model also covers the v2 bridge route constructor and the
 attestation/mint decision lifecycle. It proves safety properties over an
@@ -38,8 +36,7 @@ behavior.
 | Task | Reach for | Notes |
 |---|---|---|
 | Bridge USDC on a modern chain | `CctpV2Bridge` | The default. Permissionless mint — see relayer-race note below. |
-| Bridge EURC on Ethereum <-> Base | `CctpV2Bridge::burn_asset` / `transfer_asset` with `CctpTransferAsset::Eurc` | Standard mode is modeled now; Circle's public Iris fee endpoint remains USDC-only. |
-| Bridge USDC on a v1-only legacy chain | `Cctp` | You extract the message from chain yourself. |
+| Inspect EURC metadata | `CctpTransferAsset::Eurc` | Never use the USDC messenger to approve or transfer EURC. See [#219](https://github.com/suchapalaver/cctp-rs/issues/219). |
 | Submit a burn and let any relayer complete it | `CctpV2Bridge::wait_for_receive` | Cheapest happy path. |
 | Submit a burn and try to self-relay | `CctpV2Bridge::mint_if_needed` | Returns `MintResult::AlreadyRelayed` if a relayer beat you. **Do not use raw `mint`** unless you've checked. |
 | Check if a transfer already completed | `CctpV2Bridge::is_message_received` | Returns `bool`. |
@@ -75,15 +72,11 @@ behavior.
 - **Mainnet vs testnet hit different Iris hosts** (`iris-api.circle.com` vs
   `iris-api-sandbox.circle.com`). Selection is automatic from the chain — but
   if you stub the API in tests, stub both.
-- **Asset-aware helpers are the validated path.** `burn`, `approve`,
-  `ensure_approval`, and `transfer` are raw token-address contract wrappers for
-  advanced flows. Prefer `burn_asset`, `approve_asset`,
-  `ensure_asset_approval`, and `transfer_asset` when moving modeled CCTP assets
-  so unsupported asset/chain pairs fail before RPC.
-- **Non-USDC fee endpoints are not published yet.** Circle documents
-  `/v2/burn/USDC/fees` and `/v2/fastBurn/USDC/allowance`; EURC fee helpers must
-  return `TransferFeeEndpointUnavailable` until Circle publishes an EURC Iris
-  fee endpoint.
+- **Use asset-aware helpers for USDC.** The V2 bridge rejects known
+  source-chain EURC addresses before RPC, including raw address arguments.
+  Keep EURC lookups separate from execution. Unknown tokens and direct
+  contract calls still require independent spender and service checks. See the
+  [EURC execution limits](README.md#eurc-execution-limits).
 - **Fast Transfer allowance is global.** `get_fast_transfer_allowance()` checks
   Circle's USDC allowance pool for the selected Iris environment, not a
   source/destination route. Compare it with the planned burn amount before using
