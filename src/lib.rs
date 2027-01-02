@@ -45,7 +45,7 @@
 //!     .source_provider(eth_provider)
 //!     .destination_provider(linea_provider)
 //!     .recipient("0x742d35Cc6634C0532925a3b844Bc9e7595f8fA0d".parse()?)
-//!     .transfer_mode(TransferMode::Fast { max_fee: U256::from(100) })  // sub-30 second settlement
+//!     .transfer_mode(TransferMode::Fast { max_fee: U256::from(100) })
 //!     .build();
 //!
 //! // V2 uses transaction hash directly and returns both message and attestation

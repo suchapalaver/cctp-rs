@@ -115,10 +115,11 @@ pub trait CctpBridge: Send + Sync {
 
     /// Returns the finality threshold for this bridge (v2 feature)
     ///
-    /// The finality threshold determines how quickly attestations are issued:
+    /// The threshold sets the source finality required for attestation, not
+    /// the destination execution time:
     ///
-    /// - **Fast** (1000): "confirmed" finality level, ~30 second settlement
-    /// - **Standard** (2000): "finalized" finality level, ~15 minute settlement
+    /// - **Fast** (1000): "confirmed" source finality
+    /// - **Standard** (2000): "finalized" source finality
     ///
     /// # Default Implementation
     ///

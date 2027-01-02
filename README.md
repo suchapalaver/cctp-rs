@@ -26,7 +26,7 @@ Circle software, and protocol currency work is tracked publicly in the
   currently implements all 31 domain IDs in Circle's current CCTP
   domain table
 - 📦 **Builder pattern** for intuitive API usage
-- ⚡ **CCTP v2 support** with fast transfers (<30s settlement)
+- ⚡ **CCTP v2 support** with earlier source attestation on Fast Transfer routes
 - 🤝 **Relayer-aware** APIs for permissionless v2 relay handling
 - 🎯 **Programmable hooks** for advanced use cases
 - 🔍 **Comprehensive observability** with OpenTelemetry integration
@@ -881,7 +881,7 @@ Check out the [`examples/`](examples/) directory for complete working examples:
 - [`v2_integration_validation.rs`](examples/v2_integration_validation.rs) - Comprehensive v2 validation (no network required)
 - [`v2_asset_support.rs`](examples/v2_asset_support.rs) - Asset-aware route and token-address validation (no network required)
 - [`v2_standard_transfer.rs`](examples/v2_standard_transfer.rs) - Standard transfer with finality
-- [`v2_fast_transfer.rs`](examples/v2_fast_transfer.rs) - Fast transfer (<30s settlement)
+- [`v2_fast_transfer.rs`](examples/v2_fast_transfer.rs) - Opt-in testnet validation for Fast Transfer
 - [`testnet_validation.rs`](examples/testnet_validation.rs) - Opt-in funded, chain-configurable testnet transfer harness
 - [`basic_bridge.rs`](examples/basic_bridge.rs) - Inspect a V2 USDC route offline
 - [`multi_chain.rs`](examples/multi_chain.rs) - List validated V2 USDC destinations offline

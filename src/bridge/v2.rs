@@ -72,7 +72,7 @@ const FORWARDING_SERVICE_QUERY_PARAMETER: &str = "forward";
 ///
 /// # V2 Features
 ///
-/// - **Fast Transfer**: Sub-30 second settlement times (vs 13-19 minutes in v1)
+/// - **Fast Transfer**: Earlier source attestation on eligible routes, without a destination execution guarantee
 /// - **Programmable Hooks**: Execute custom logic post-transfer (swaps, lending, etc.)
 /// - **Expanded Networks**: 21 v2-capable EVM chain families supported
 ///   (the 7 v1 chain families plus 14 v2-only families) across 21 testnet

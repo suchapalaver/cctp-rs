@@ -56,7 +56,8 @@ use crate::{protocol::FinalityThreshold, ForwardingServiceHookData};
 pub enum TransferMode {
     /// Plain burn at finalized finality (threshold 2000), no hooks.
     ///
-    /// Settlement matches v1 timing (13–19 min). No fast-transfer fee.
+    /// Source attestation follows the finalized threshold. This mode does not
+    /// set a Fast Transfer fee cap.
     #[default]
     Standard,
 

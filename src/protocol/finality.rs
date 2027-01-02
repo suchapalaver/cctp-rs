@@ -16,9 +16,11 @@ use thiserror::Error;
 
 /// Finality threshold for CCTP v2 messages
 ///
-/// Determines the level of finality required before Circle's attestation service
-/// will sign a message. Lower thresholds enable faster transfers but may have
-/// slightly higher fees.
+/// Determines the source finality required before Circle's attestation service
+/// signs a message. The threshold does not establish destination finality or
+/// receipt. See [`crate::CctpV2::fast_transfer_confirmation_time_seconds`] and
+/// [`crate::CctpV2::standard_transfer_confirmation_time_seconds`] for
+/// chain-specific source-attestation estimates.
 ///
 /// # Examples
 ///
@@ -37,18 +39,10 @@ use thiserror::Error;
 #[serde(rename_all = "snake_case")]
 #[repr(u32)]
 pub enum FinalityThreshold {
-    /// Fast Transfer - Attestation at confirmed block level (threshold: 1000)
-    ///
-    /// - Settlement time: Under 30 seconds
-    /// - Fee: route-dependent and subject to change
-    /// - Use case: Time-sensitive operations, arbitrage, real-time `DeFi`
+    /// Fast Transfer: attestation at confirmed source block level (1000).
     Fast = 1000,
 
-    /// Standard Transfer - Attestation at finalized block level (threshold: 2000)
-    ///
-    /// - Settlement time: 13-19 minutes (same as v1)
-    /// - Fee: 0 basis points
-    /// - Use case: Non-urgent transfers, maximum security
+    /// Standard Transfer: attestation at finalized source block level (2000).
     Standard = 2000,
 }
 
