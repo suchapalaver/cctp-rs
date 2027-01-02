@@ -1852,9 +1852,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         token_address: Address,
     ) -> std::result::Result<(TxHash, TxHash), V2TransferSubmissionError> {
         if self.transfer_mode.is_forwarding() {
-            return Err(V2TransferSubmissionError::NoBurnHash {
-                source: CctpError::ForwardingServiceSelfRelayUnsupported,
-            });
+            return Err(V2TransferSubmissionError::no_burn_hash(
+                CctpError::ForwardingServiceSelfRelayUnsupported,
+            ));
         }
 
         info!(
@@ -1873,7 +1873,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         let burn_tx_hash = self
             .burn(amount, from, token_address)
             .await
-            .map_err(|source| V2TransferSubmissionError::NoBurnHash { source })?;
+            .map_err(V2TransferSubmissionError::no_burn_hash)?;
 
         info!(
             burn_tx_hash = %burn_tx_hash,
@@ -1894,7 +1894,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             .await
             .map_err(|source| V2TransferSubmissionError::Attestation {
                 burn_tx_hash,
-                source,
+                source: Box::new(source),
             })?;
 
         info!(
@@ -1910,7 +1910,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             .await
             .map_err(|source| V2TransferSubmissionError::MintSubmission {
                 burn_tx_hash,
-                source,
+                source: Box::new(source),
             })?;
 
         info!(
@@ -1985,7 +1985,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ) -> std::result::Result<(TxHash, TxHash), V2TransferSubmissionError> {
         let token_address = self
             .source_token_address(asset)
-            .map_err(|source| V2TransferSubmissionError::NoBurnHash { source })?;
+            .map_err(V2TransferSubmissionError::no_burn_hash)?;
         self.submit_transfer(amount, from, token_address).await
     }
 

@@ -34,6 +34,10 @@ This project adheres to the highest standards of professional conduct. Please be
 - Git and Rust. With rustup, the repository selects the development toolchain
   from [rust-toolchain.toml](rust-toolchain.toml). The minimum Rust version for
   library users is 1.94.1, as declared in [Cargo.toml](Cargo.toml).
+  CI uses [the Rust setup action](.github/actions/setup-rust/action.yml) to
+  override the development pin and verify each requested compiler. To reproduce
+  a matrix job locally, use an explicit channel such as
+  `cargo +stable clippy --locked --all-targets --all-features -- -D warnings`.
 - If you use Nix, run `nix develop` in the checkout for the pinned Rust
   toolchain, native build dependencies and Lean toolchain manager.
 
