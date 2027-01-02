@@ -334,7 +334,7 @@ async fn transfer_submission_retains_the_known_burn_hash_and_original_cause(
         ) => source,
         (_, error) => panic!("unexpected submission stage: {error:?}"),
     };
-    assert_submission_cause(case, cause);
+    assert_submission_cause(case, *cause);
 }
 
 #[derive(Clone, Copy)]

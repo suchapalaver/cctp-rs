@@ -30,6 +30,8 @@ jobs:
           test -n "$baseline"
           echo "revision=$baseline" >> "$GITHUB_OUTPUT"
 
+      - uses: ./.github/actions/setup-rust
+
       - name: Install cargo-semver-checks
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:

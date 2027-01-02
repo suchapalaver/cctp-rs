@@ -354,7 +354,7 @@ pub enum V2TransferSubmissionError {
     NoBurnHash {
         /// The original validation or source submission error.
         #[source]
-        source: CctpError,
+        source: Box<CctpError>,
     },
     /// Attestation lookup failed after the source RPC returned a burn hash.
     #[error("attestation lookup failed for source burn {burn_tx_hash}: {source}")]
@@ -363,7 +363,7 @@ pub enum V2TransferSubmissionError {
         burn_tx_hash: TxHash,
         /// The original attestation lookup error.
         #[source]
-        source: CctpError,
+        source: Box<CctpError>,
     },
     /// The destination mint step failed after the source RPC returned a burn hash.
     #[error("destination mint step failed for source burn {burn_tx_hash}: {source}")]
@@ -372,11 +372,17 @@ pub enum V2TransferSubmissionError {
         burn_tx_hash: TxHash,
         /// The original message validation or destination submission error.
         #[source]
-        source: CctpError,
+        source: Box<CctpError>,
     },
 }
 
 impl V2TransferSubmissionError {
+    pub(crate) fn no_burn_hash(source: CctpError) -> Self {
+        Self::NoBurnHash {
+            source: Box::new(source),
+        }
+    }
+
     /// Returns the source burn hash if the RPC returned one during this call.
     #[must_use]
     pub const fn burn_tx_hash(&self) -> Option<TxHash> {
@@ -392,7 +398,7 @@ impl V2TransferSubmissionError {
         match self {
             Self::NoBurnHash { source }
             | Self::Attestation { source, .. }
-            | Self::MintSubmission { source, .. } => source,
+            | Self::MintSubmission { source, .. } => *source,
         }
     }
 }
