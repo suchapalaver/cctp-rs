@@ -900,6 +900,41 @@ async fn verify_rejects_the_wrong_destination_network_before_reading_the_nonce()
 }
 
 #[tokio::test]
+async fn a_later_unused_nonce_is_unconfirmed_and_does_not_authorize_another_mint() {
+    let fixture = Fixture::new(MintReply::Hash).await;
+    fixture.burn_once().await;
+    fixture.interrupt_after_hash_saved().await;
+    let saved = saved_files(fixture.home.path());
+    let source_requests = fixture.source.received_requests().await.unwrap().len();
+    let iris_requests = fixture.iris.received_requests().await.unwrap().len();
+
+    fixture.nonce_used.store(true, Ordering::Relaxed);
+    fixture.verify(true).await;
+    assert_eq!(saved_files(fixture.home.path()), saved);
+    fixture.nonce_used.store(false, Ordering::Relaxed);
+    fixture.verify(false).await;
+    assert_eq!(saved_files(fixture.home.path()), saved);
+    assert_eq!(
+        (
+            fixture.source.received_requests().await.unwrap().len(),
+            fixture.iris.received_requests().await.unwrap().len(),
+        ),
+        (source_requests, iris_requests)
+    );
+    fixture.assert_one_send_per_chain().await;
+
+    // An unused read does not clear the earlier broadcast attempt.
+    let reads_before_resume = fixture.nonce_reads.load(Ordering::Relaxed);
+    fixture.run(Resume, Outcome::Pending).await;
+    assert_eq!(
+        fixture.nonce_reads.load(Ordering::Relaxed),
+        reads_before_resume + 1
+    );
+    assert_eq!(saved_files(fixture.home.path()), saved);
+    fixture.assert_one_send_per_chain().await;
+}
+
+#[tokio::test]
 async fn restart_tracks_pending_mint_without_resending() {
     let fixture = Fixture::new(MintReply::Hash).await;
     fixture.burn_once().await;
