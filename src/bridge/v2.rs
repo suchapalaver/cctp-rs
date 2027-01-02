@@ -3349,7 +3349,7 @@ mod tests {
                 serde_json::from_str(MODEL_FIXTURES).expect("Lean lifecycle fixtures parse");
             assert_eq!(
                 fixtures.lifecycle_transition_vectors.len(),
-                10 * 12,
+                11 * 13,
                 "every modeled state/event pair must have a verdict"
             );
 
@@ -3358,7 +3358,7 @@ mod tests {
                 .iter()
                 .map(|vector| (&vector.state, &vector.event))
                 .collect::<std::collections::HashSet<_>>();
-            assert_eq!(unique_pairs.len(), 10 * 12);
+            assert_eq!(unique_pairs.len(), 11 * 13);
             assert!(fixtures
                 .lifecycle_transition_vectors
                 .iter()
@@ -3914,6 +3914,18 @@ mod tests {
         async fn pre_received_message_short_circuits_without_mint() {
             let (result, methods) = run(Scenario::AlreadyReceived).await;
             assert_eq!(result.unwrap(), MintResult::AlreadyRelayed);
+            assert_eq!(methods, ["eth_call"]);
+        }
+
+        #[tokio::test]
+        async fn unavailable_preflight_does_not_attempt_mint() {
+            let (result, methods) = run(Scenario::ReceiptFails).await;
+            assert!(matches!(
+                result,
+                Err(CctpError::Contract(alloy_contract::Error::TransportError(
+                    RpcError::LocalUsageError(_)
+                )))
+            ));
             assert_eq!(methods, ["eth_call"]);
         }
 

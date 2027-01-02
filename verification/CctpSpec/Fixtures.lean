@@ -300,10 +300,14 @@ private def mintScope : MintScope :=
   ⟨.ethereumMainnet, .lineaMainnet, fastWithHookMessage.header.nonce,
     ⟨fastWithHookMessage.encode, [0x22]⟩⟩
 
+private def observedAttempt (scope : MintScope) (readOn : Chain) (nonce : List UInt8)
+    (payload : MintPayload) (outcome : MintAttemptOutcome) : List MintObservation :=
+  [.requestAttestation, .iris ⟨.complete, scope.payload⟩, .nonceRead readOn nonce .unused,
+   .mintAttempt scope.destination payload outcome]
+
 private def observedMint (scope : MintScope) (readOn : Chain) (nonce : List UInt8)
     (submitted : MintPayload) : List MintObservation :=
-  [.requestAttestation, .iris ⟨.complete, scope.payload⟩, .nonceRead readOn nonce false,
-   .submit scope.destination submitted]
+  observedAttempt scope readOn nonce submitted .submitted
 
 private theorem matching_mint_is_reachable :
     mintScope.run (observedMint mintScope .lineaMainnet mintScope.nonce mintScope.payload) =
@@ -334,6 +338,29 @@ private theorem a_decodable_placeholder_cannot_authorize_the_mint :
       ⟨minimalMessage.encode, [0x22]⟩⟩
     scope.run (observedMint scope .unichainMainnet scope.nonce scope.payload) = none := by
   decide +kernel
+
+private def candidateAttempt : List MintObservation :=
+  observedAttempt mintScope .lineaMainnet mintScope.nonce mintScope.payload .possibleRelayError
+
+private def afterRecheck (chain : Chain) (outcome : NonceReadOutcome) : Option LifecycleState :=
+  mintScope.run (candidateAttempt ++ [.nonceRead chain mintScope.nonce outcome])
+
+private theorem candidate_error_is_not_receipt :
+    mintScope.run candidateAttempt = some .awaitingRelayRecheck := by decide +kernel
+
+private theorem used_preflight_needs_no_attempt :
+    mintScope.run [.requestAttestation, .iris ⟨.complete, mintScope.payload⟩,
+      .nonceRead .lineaMainnet mintScope.nonce .used] = some .alreadyRelayed := by decide +kernel
+
+private theorem used_recheck_reports_receipt :
+    afterRecheck .lineaMainnet .used = some .alreadyRelayed := by decide +kernel
+
+private theorem unsuccessful_rechecks_leave_the_attempt_failed :
+    afterRecheck .lineaMainnet .unused = some .failed ∧
+    afterRecheck .lineaMainnet .unavailable = some .failed := by decide +kernel
+
+private theorem positive_recheck_on_another_environment_is_rejected :
+    afterRecheck .lineaSepolia .used = none := by decide +kernel
 
 end
 
