@@ -37,9 +37,9 @@ behavior.
 |---|---|---|
 | Bridge USDC on a modern chain | `CctpV2Bridge` | The default. Permissionless mint — see relayer-race note below. |
 | Inspect EURC metadata | `CctpTransferAsset::Eurc` | Never use the USDC messenger to approve or transfer EURC. See [#219](https://github.com/suchapalaver/cctp-rs/issues/219). |
-| Submit a burn and let any relayer complete it | `CctpV2Bridge::wait_for_receive` | Cheapest happy path. |
-| Submit a burn and try to self-relay | `CctpV2Bridge::mint_if_needed` | Returns `MintResult::AlreadyRelayed` if a relayer beat you. **Do not use raw `mint`** unless you've checked. |
-| Check if a transfer already completed | `CctpV2Bridge::is_message_received` | Returns `bool`. |
+| Observe receipt without self-relaying | `CctpV2Bridge::wait_for_receive` | Waits for the destination RPC to report the exact attested nonce as used. |
+| Check for receipt before self-submitting | `CctpV2Bridge::mint_if_needed` | `Minted` is a submission hash; `AlreadyRelayed` is a positive nonce read. |
+| Read the current nonce status once | `CctpV2Bridge::is_message_received` | Does not identify the relayer or establish finality. |
 | Inspect a v2 message as JSON | `ParsedV2MessageSummary::parse` | Returns `ParseMessageError`, not `CctpError`; non-EVM body words stay in `*_bytes` fields. |
 | Drive contracts directly (custom hooks, batch flows) | `TokenMessengerV2Contract` / `MessageTransmitterV2Contract` | Bridge types wrap these. |
 | Look up chain config without a provider | `CctpV1` / `CctpV2` traits on `NamedChain` | Pure functions: domain id, addresses, confirmation times. |
@@ -53,9 +53,9 @@ behavior.
   returned by `CctpV2Bridge::get_attestation`, which fetches the canonical
   version from Circle's Iris API.
 - **V2 is permissionless.** Third-party relayers (Synapse, LI.FI, others) watch
-  for burns and may complete the mint before you do. Prefer `mint_if_needed`
-  over `mint`; the former returns `MintResult::AlreadyRelayed` instead of
-  surfacing a confusing on-chain revert.
+  for burns and may mint before you do. Prefer `mint_if_needed` over raw
+  `mint`: it checks the exact nonce before submitting and rechecks after a
+  possible relay error. A positive read does not identify who minted.
 - **`recipient` is `bytes32`, not `address`.** It's the 20-byte address
   left-padded to 32 bytes. The builder accepts an `Address` and handles padding;
   if you go around the builder, do the padding yourself.

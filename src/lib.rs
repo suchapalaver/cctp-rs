@@ -18,7 +18,7 @@
 //! |-----------------------------------------------------|-------------------------------------|
 //! | Bridge USDC                                        | [`CctpV2Bridge`]                    |
 //! | Inspect an existing V1 burn                         | [`Cctp`]                            |
-//! | Self-relay safely against permissionless relayers   | [`CctpV2Bridge::mint_if_needed`]    |
+//! | Check for an existing relay before self-submitting  | [`CctpV2Bridge::mint_if_needed`]    |
 //! | Wait for any relayer (cheapest happy path)          | [`CctpV2Bridge::wait_for_receive_with_policy`] |
 //! | Inspect a v2 message as serializable JSON           | [`ParsedV2MessageSummary`]          |
 //! | Look up chain config without a provider             | [`CctpV1`] / [`CctpV2`] traits      |
@@ -45,7 +45,7 @@
 //!     .source_provider(eth_provider)
 //!     .destination_provider(linea_provider)
 //!     .recipient("0x742d35Cc6634C0532925a3b844Bc9e7595f8fA0d".parse()?)
-//!     .transfer_mode(TransferMode::Fast { max_fee: U256::from(100) })  // sub-30 second settlement
+//!     .transfer_mode(TransferMode::Fast { max_fee: U256::from(100) })
 //!     .build();
 //!
 //! // V2 uses transaction hash directly and returns both message and attestation

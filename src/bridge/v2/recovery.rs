@@ -130,9 +130,10 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// Persist the source transaction hash and burn selector, and reuse the same route on
     /// restart. The attested message determines the mint recipient, not the builder's recipient.
-    /// If a relayer wins the race, this returns [`MintResult::AlreadyRelayed`] only on a
-    /// positive nonce read. [`MintResult::Minted`] means submitted, not confirmed: repeated
-    /// calls while a destination submission is still pending can submit another mint attempt.
+    /// This returns [`MintResult::AlreadyRelayed`] only on a positive read of the
+    /// exact nonce, without identifying who relayed it. [`MintResult::Minted`]
+    /// means submitted, not confirmed. Repeated calls while a submission is
+    /// still pending can submit another mint attempt.
     /// Track a returned mint transaction hash before retrying. For forwarded transfers, use
     /// [`Self::get_burn_attestation`] and [`Self::wait_for_receive`] instead of self-relaying.
     pub async fn resume_burn(

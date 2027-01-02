@@ -1,18 +1,19 @@
 // SPDX-FileCopyrightText: 2025 Semiotic AI, Inc.
+// SPDX-FileCopyrightText: 2027 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
 //! CCTP v2 Standard Transfer Example
 //!
-//! This example demonstrates how to perform a standard CCTP v2 transfer between chains.
-//! Standard transfers use finality threshold 2000 ("finalized" level) for maximum security
-//! and typically complete in 10-15 minutes.
+//! This example prints the steps of a standard CCTP v2 transfer without sending
+//! transactions. Threshold 2000 requests finalized source state before attestation;
+//! it does not establish destination execution or finality.
 //!
 //! Run with: `cargo run --example v2_standard_transfer`
 
 use alloy_chains::NamedChain;
 use alloy_primitives::{Address, U256};
 use alloy_provider::ProviderBuilder;
-use cctp_rs::{CctpError, CctpV2, CctpV2Bridge};
+use cctp_rs::{CctpError, CctpV2, CctpV2Bridge, PollingConfig};
 use std::str::FromStr;
 
 #[tokio::main]
@@ -63,9 +64,17 @@ async fn main() -> Result<(), CctpError> {
     println!("   Source Chain: {}", bridge.source_chain());
     println!("   Destination Chain: {}", bridge.destination_chain());
     println!("   Recipient: {}", bridge.recipient());
-    println!("   Transfer Mode: Standard (Finalized)");
-    println!("   Finality Threshold: {}", bridge.finality_threshold());
-    println!("   Expected Settlement: 10-15 minutes (finality level 2000)\n");
+    println!("   Transfer Mode: Standard");
+    println!(
+        "   Source finality threshold: {}",
+        bridge.finality_threshold()
+    );
+    println!(
+        "   Average source attestation time: {} seconds\n",
+        bridge
+            .source_chain()
+            .standard_transfer_confirmation_time_seconds()?
+    );
 
     // Step 4: Get v2 contract addresses
     println!("4️⃣ V2 Contract Addresses:");
@@ -120,8 +129,10 @@ async fn main() -> Result<(), CctpError> {
     println!("      ```\n");
 
     println!("   ⏳ Step 3: Wait for attestation");
-    println!("      Polling interval: 60 seconds (standard)");
-    println!("      Expected wait: 10-15 minutes");
+    println!(
+        "      Polling interval: {} seconds (standard)",
+        PollingConfig::default().poll_interval_secs()
+    );
     println!(
         "      API endpoint: {}",
         bridge.create_url([0u8; 32].into())?.as_str()
@@ -129,30 +140,30 @@ async fn main() -> Result<(), CctpError> {
     println!("      Code example:");
     println!("      ```rust");
     println!("      // V2 uses tx hash directly (no need to extract message hash first)");
-    println!("      let attestation = bridge.get_attestation(");
-    println!("          burn_tx,");
-    println!("          None,  // Use default max attempts (30)");
-    println!("          None,  // Use default poll interval (60s)");
-    println!("      ).await?;");
+    println!("      let (message, attestation) = bridge");
+    println!("          .get_attestation(burn_tx, cctp_rs::PollingConfig::default())");
+    println!("          .await?;");
     println!("      ```\n");
 
-    println!("   💰 Step 4: Mint USDC on destination chain");
-    println!("      Method: bridge.mint()");
-    println!("      → Uses receiveMessage() to complete transfer");
+    println!("   💰 Step 4: Submit a destination mint if the nonce is unused");
+    println!("      Method: bridge.mint_if_needed()");
+    println!("      → A returned hash does not establish execution");
     println!("      Code example:");
     println!("      ```rust");
-    println!("      let mint_tx = bridge.mint(");
-    println!("          message,");
-    println!("          attestation,");
-    println!("          from_address,");
-    println!("      ).await?;");
+    println!("      let result = bridge.mint_if_needed(message.clone(), attestation, from_address).await?;");
+    println!("      if let cctp_rs::MintResult::Minted(tx) = result {{");
+    println!("          println!(\"Mint submitted: {{tx}}\");");
+    println!("      }}");
     println!("      ```\n");
 
-    // Step 7: Full transfer example
-    println!("7️⃣ Complete Transfer Example:");
-    println!("   Full end-to-end transfer in one call:\n");
+    println!("   Step 5: Observe receipt using the same canonical message");
+    println!("      bridge.wait_for_receive(&message, None).await?;\n");
+
+    // Step 7: Transfer submission example
+    println!("7️⃣ Transfer Submission Example:");
+    println!("   Burn, fetch attestation, and submit a mint in one call:\n");
     println!("   ```rust");
-    println!("   // This handles burn → attestation → mint automatically");
+    println!("   // The mint hash is returned before destination execution is observed.");
     println!("   let (burn_tx, mint_tx) = bridge.transfer(");
     println!("       U256::from(1_000_000),  // 1 USDC");
     println!("       from_address,");
@@ -163,20 +174,18 @@ async fn main() -> Result<(), CctpError> {
     // Step 8: Key differences from v1
     println!("8️⃣ V2 Standard Transfer vs V1:");
     println!("   ✅ Unified contract addresses across chains");
-    println!("   ✅ Explicit finality threshold (2000 = finalized)");
+    println!("   ✅ Explicit source finality threshold (2000 = finalized)");
     println!("   ✅ Support for fast transfers (TransferMode::Fast)");
     println!(
         "   ✅ Support for programmable hooks (TransferMode::StandardWithHook / FastWithHook)"
     );
-    println!("   ✅ Same security level as v1 (finalized blocks)");
-    println!("   ✅ No fees for standard transfers\n");
+    println!("   Source finality is separate from destination receipt.\n");
 
     // Step 9: Best practices
     println!("9️⃣ Best Practices:");
     println!("   📌 Use standard transfers for:");
     println!("      - Large transfers requiring maximum security");
-    println!("      - When time is not critical (10-15 min is acceptable)");
-    println!("      - When you want to avoid any fees");
+    println!("      - When waiting for source finality is acceptable");
     println!("   📌 Always verify:");
     println!("      - USDC balance before burning");
     println!("      - Gas availability on both chains");
@@ -184,7 +193,7 @@ async fn main() -> Result<(), CctpError> {
     println!("   📌 Error handling:");
     println!("      - Check burn transaction confirmation");
     println!("      - Handle attestation timeout gracefully");
-    println!("      - Verify mint transaction success\n");
+    println!("      - Check the mint transaction receipt and observe the canonical nonce\n");
 
     // Step 10: Testing recommendations
     println!("🔟 Testing on Sepolia:");
@@ -206,7 +215,9 @@ async fn main() -> Result<(), CctpError> {
     println!("   - Replace RPC endpoints with your actual providers");
     println!("   - Test on Sepolia before using mainnet");
     println!("   - Ensure you have sufficient USDC and gas on both chains");
-    println!("   - Standard transfers take 10-15 minutes (use fast transfers for <30s)");
+    println!(
+        "   - Source attestation time depends on the chain; destination execution is separate"
+    );
 
     Ok(())
 }

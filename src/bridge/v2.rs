@@ -30,17 +30,18 @@ use super::transfer_mode::TransferMode;
 mod recovery;
 pub use recovery::V2BurnSelector;
 
-/// Result of attempting to mint on the destination chain
+/// Evidence returned by a destination mint attempt or preflight.
 ///
-/// CCTP v2 is permissionless - anyone can relay a message once Circle's attestation
-/// is available. Third-party relayers actively monitor for burns and may complete
-/// transfers before your application does. This enum represents both outcomes.
+/// A returned transaction hash does not establish execution. A positive nonce
+/// read does not identify the relayer or establish finalized settlement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "tx_hash", rename_all = "snake_case")]
 pub enum MintResult {
-    /// The provider returned a transaction hash. Execution is still unconfirmed.
+    /// The destination RPC returned a submission hash. The transaction may
+    /// still be pending or revert; execution was not checked.
     Minted(TxHash),
-    /// The destination transmitter reported the attested nonce as used.
+    /// The configured destination RPC reported the exact attested nonce as
+    /// used. This result does not identify the transaction or its sender.
     AlreadyRelayed,
 }
 
@@ -71,7 +72,7 @@ const FORWARDING_SERVICE_QUERY_PARAMETER: &str = "forward";
 ///
 /// # V2 Features
 ///
-/// - **Fast Transfer**: Sub-30 second settlement times (vs 13-19 minutes in v1)
+/// - **Fast Transfer**: Earlier source attestation on eligible routes, without a destination execution guarantee
 /// - **Programmable Hooks**: Execute custom logic post-transfer (swaps, lending, etc.)
 /// - **Expanded Networks**: 21 v2-capable EVM chain families supported
 ///   (the 7 v1 chain families plus 14 v2-only families) across 21 testnet
@@ -1172,10 +1173,10 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         self.burn(amount, from, token_address).await
     }
 
-    /// Complete a transfer by minting on the destination chain
+    /// Submit a mint transaction on the destination chain without a prior nonce check.
     ///
-    /// This submits the `receiveMessage` transaction with the attestation so
-    /// the destination `MessageTransmitterV2` can finalize the mint.
+    /// This submits `receiveMessage` with Circle's attestation. It does not wait
+    /// for execution or check whether another relayer already used the nonce.
     /// Before RPC, this parses the full burn message, rejects a placeholder
     /// nonce, then checks that the header targets [`Self::destination_domain_id`].
     /// A mismatch returns [`CctpError::DestinationDomainMismatch`].
@@ -1189,22 +1190,22 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// # Returns
     ///
-    /// The transaction hash of the mint transaction
+    /// The submission hash returned by the destination RPC, not a receipt.
+    /// The transaction may still be pending or revert. Use
+    /// [`Self::wait_for_receive`] with the same canonical message to observe
+    /// its nonce as used, or look up the hash to inspect this transaction.
     ///
     /// # Example
     ///
-    /// ```rust,ignore
+    /// ```rust,no_run
     /// # use cctp_rs::CctpV2Bridge;
     /// # use alloy_primitives::Address;
-    /// # async fn example<P>(
-    /// #     bridge: CctpV2Bridge<P>,
-    /// #     message: Vec<u8>,
-    /// #     attestation: Vec<u8>
-    /// # ) -> Result<(), Box<dyn std::error::Error>>
-    /// # where P: alloy_provider::Provider<alloy_network::Ethereum> + Clone
-    /// # {
-    /// let from_address = "0x742d35Cc6634C0532925a3b844Bc9e7595f8fA0d".parse()?;
-    /// let tx_hash = bridge.mint(message, attestation, from_address).await?;
+    /// # async fn example<P: alloy_provider::Provider + Clone>(
+    /// #     bridge: CctpV2Bridge<P>, message: Vec<u8>, attestation: Vec<u8>, from: Address,
+    /// # ) -> cctp_rs::Result<()> {
+    /// let tx_hash = bridge.mint(message.clone(), attestation, from).await?;
+    /// println!("Mint submitted: {tx_hash}");
+    /// bridge.wait_for_receive(&message, None).await?;
     /// # Ok(())
     /// # }
     /// ```
@@ -1270,7 +1271,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         info!(
             tx_hash = %tx_hash,
             version = "v2",
-            event = "mint_transaction_sent"
+            evidence = "submission_hash",
+            event = "mint_transaction_sent",
+            "Destination RPC returned a mint submission hash"
         );
 
         Ok(tx_hash)
@@ -1289,8 +1292,10 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// # Returns
     ///
-    /// * `true` if the message has been processed (funds already minted)
-    /// * `false` if the message is still pending
+    /// * `true` if the configured RPC reports that the exact nonce is used;
+    ///   this does not establish finality or identify the relayer
+    /// * `false` if the RPC reports that the nonce is unused; this does not
+    ///   establish whether a transaction was submitted or is pending
     ///
     /// # Example
     ///
@@ -1300,7 +1305,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///     PollingConfig::fast_transfer(),
     /// ).await?;
     /// if bridge.is_message_received(&message).await? {
-    ///     println!("Transfer already complete!");
+    ///     println!("Destination RPC reports the attested nonce as used");
     /// }
     /// ```
     pub async fn is_message_received(&self, message: &[u8]) -> Result<bool> {
@@ -1342,13 +1347,11 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         self.wait_for_receive_with_policy(message, policy).await
     }
 
-    /// Wait until a message has been received on the destination chain
+    /// Wait until the destination RPC reports the attested nonce as used.
     ///
-    /// Polls the destination chain until the message is processed, regardless
-    /// of who relayed it (your application or a third-party relayer). Use this
-    /// when you don't need to self-relay and just want to know when the transfer
-    /// is complete. The message must pass the destination and nonce checks
-    /// described in [`Self::mint`] before polling starts.
+    /// This only observes receipt; it does not submit a mint. Use it to watch
+    /// for a relay or observe your own submission. The message must pass the
+    /// destination and nonce checks described in [`Self::mint`] before polling.
     ///
     /// The first read starts immediately. Every unused reply triggers a sleep,
     /// including the last one. A pending read can outlast the entire interval
@@ -1362,10 +1365,12 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// # Returns
     ///
-    /// * `Ok(())` when the message has been received
+    /// * `Ok(())` when the configured RPC reports the attested nonce as used.
+    ///   This does not identify the relayer or establish finalized settlement.
     /// * [`CctpError::UnexpectedNonceStatus`] immediately for an unexpected nonce status
     /// * [`CctpError::ReceiveTimeout`] after all attempts returned unused and
-    ///   the final sleep completed. Receipt may still occur later.
+    ///   the final sleep completed. This does not cancel a mint, establish
+    ///   transaction failure, or imply that submitting again is safe.
     ///
     /// # Example
     ///
@@ -1418,7 +1423,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                     info!(
                         attempt = attempt,
                         version = "v2",
-                        event = "message_received_confirmed"
+                        evidence = "used_nonce",
+                        event = "message_received_confirmed",
+                        "Destination RPC reports the attested nonce as used"
                     );
                     return Ok(());
                 }
@@ -1439,7 +1446,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                     "wait_for_receive polling timed out after {max_attempts} attempts"
                 ),
                 Some(&format!(
-                    "Poll interval: {poll_interval} seconds; destination chain never reported receipt"
+                    "Poll interval: {poll_interval} seconds; no used nonce was observed during this wait"
                 )),
             );
             error!(
@@ -1447,7 +1454,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                 poll_interval_secs = poll_interval,
                 version = "v2",
                 error_type = "ReceiveTimeout",
-                event = "wait_for_receive_timeout"
+                event = "wait_for_receive_timeout",
+                "No used nonce observed before the receipt polling budget expired"
             );
 
             Err(CctpError::ReceiveTimeout)
@@ -1463,8 +1471,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// [`CctpError::UnexpectedNonceStatus`].
     /// If submission fails with a [possible relay error](CctpError::is_already_relayed),
     /// this checks the same nonce once more, with a 30-second timeout on that
-    /// read. An unused nonce, unexpected status, failed read or timeout returns the original
-    /// submission error. The mint is never resubmitted.
+    /// read. An unused nonce, unexpected status, failed read or timeout returns
+    /// the original submission error. This call does not resubmit. A later call
+    /// can submit again while an attempt is pending; track the returned hash.
     ///
     /// # Arguments
     ///
@@ -1474,22 +1483,28 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// # Returns
     ///
-    /// * `Ok(MintResult::Minted(tx_hash))` on submission, without waiting for execution
-    /// * `Ok(MintResult::AlreadyRelayed)` if either check observes the nonce as used
+    /// * `Ok(MintResult::Minted(tx_hash))` when the RPC returns a submission
+    ///   hash. Keep that hash and use [`Self::wait_for_receive`] with the same
+    ///   canonical message to observe receipt.
+    /// * `Ok(MintResult::AlreadyRelayed)` if either check observes the nonce as
+    ///   used, without attributing it to a particular relayer.
     ///
     /// # Example
     ///
-    /// ```rust,ignore
-    /// let burn_tx = bridge.burn(amount, from, usdc).await?;
-    /// let (message, attestation) = bridge.get_attestation(
-    ///     burn_tx,
-    ///     PollingConfig::fast_transfer(),
-    /// ).await?;
-    ///
-    /// match bridge.mint_if_needed(message, attestation, from).await? {
-    ///     MintResult::Minted(tx) => println!("Submitted mint: {tx}"),
-    ///     MintResult::AlreadyRelayed => println!("Destination confirmed receipt"),
+    /// ```rust,no_run
+    /// # use alloy_primitives::Address;
+    /// # use cctp_rs::{CctpV2Bridge, MintResult};
+    /// # async fn example<P: alloy_provider::Provider + Clone>(
+    /// #     bridge: CctpV2Bridge<P>, message: Vec<u8>, attestation: Vec<u8>, from: Address,
+    /// # ) -> cctp_rs::Result<()> {
+    /// let result = bridge.mint_if_needed(message.clone(), attestation, from).await?;
+    /// if let MintResult::Minted(tx) = result {
+    ///     println!("Mint submitted: {tx}");
+    ///     bridge.wait_for_receive(&message, None).await?;
     /// }
+    /// println!("Destination RPC reports the attested nonce as used");
+    /// # Ok(())
+    /// # }
     /// ```
     pub async fn mint_if_needed(
         &self,
@@ -1499,7 +1514,12 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ) -> Result<MintResult> {
         let nonce = self.attested_nonce(&message_bytes)?;
         if self.is_nonce_used(nonce).await? {
-            info!(version = "v2", event = "mint_skipped_already_relayed");
+            info!(
+                version = "v2",
+                evidence = "used_nonce",
+                event = "mint_skipped_already_relayed",
+                "Skipped mint because the destination RPC reports the attested nonce as used"
+            );
             return Ok(MintResult::AlreadyRelayed);
         }
 
@@ -1509,7 +1529,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                 info!(
                     tx_hash = %tx_hash,
                     version = "v2",
-                    event = "mint_if_needed_successful"
+                    evidence = "submission_hash",
+                    event = "mint_if_needed_successful",
+                    "Destination RPC returned a mint submission hash; receipt not checked"
                 );
                 Ok(MintResult::Minted(tx_hash))
             }
@@ -1525,7 +1547,9 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
                     info!(
                         original_error = %e,
                         version = "v2",
-                        event = "mint_raced_by_relayer"
+                        evidence = "used_nonce",
+                        event = "mint_raced_by_relayer",
+                        "Destination RPC reports the attested nonce as used after a submission error"
                     );
                     Ok(MintResult::AlreadyRelayed)
                 } else {
@@ -1764,13 +1788,12 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         self.ensure_approval(token_address, owner, amount).await
     }
 
-    /// Execute a full cross-chain transfer using an explicit token address.
+    /// Burn a token, fetch its attestation, and submit a destination mint.
     ///
-    /// This is a convenience method that orchestrates the complete transfer flow:
-    /// 1. Burns the selected token on the source chain
-    /// 2. Extracts `MessageSent` event from burn transaction
-    /// 3. Polls Circle's Iris API for attestation
-    /// 4. Mints on the destination chain
+    /// This uses raw [`Self::mint`], not [`Self::mint_if_needed`]: it neither
+    /// checks for a prior relay nor waits for destination receipt. A later
+    /// error does not undo a submitted burn. Use the separate burn and mint
+    /// steps if you need to retain the burn hash when a later step fails.
     ///
     /// Prefer [`Self::transfer_asset`] for USDC. Do not use this method for EURC.
     ///
@@ -1782,7 +1805,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// # Returns
     ///
-    /// Tuple of (`burn_tx_hash`, `mint_tx_hash`)
+    /// The source burn hash and destination mint submission hash. A returned
+    /// mint hash does not establish successful execution or finality.
     ///
     /// # Errors
     ///
@@ -1804,7 +1828,7 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     /// let usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48".parse()?;
     ///
     /// let (burn_tx, mint_tx) = bridge.transfer(amount, from_address, usdc).await?;
-    /// println!("Transfer complete! Burn: {}, Mint: {}", burn_tx, mint_tx);
+    /// println!("Burn: {burn_tx}; mint submitted: {mint_tx}");
     /// # Ok(())
     /// # }
     /// ```
@@ -1857,24 +1881,26 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
             event = "attestation_received"
         );
 
-        // Step 3: Mint tokens on destination chain
+        // Step 3: Submit the destination mint without waiting for execution.
         let mint_tx_hash = self.mint(message_bytes, attestation, from).await?;
 
         info!(
             burn_tx_hash = %burn_tx_hash,
             mint_tx_hash = %mint_tx_hash,
             version = "v2",
-            event = "full_transfer_completed"
+            evidence = "submission_hash",
+            event = "full_transfer_completed",
+            "Burn and mint submission hashes returned; destination receipt not checked"
         );
 
         Ok((burn_tx_hash, mint_tx_hash))
     }
 
-    /// Executes a full cross-chain transfer for a modeled CCTP asset.
+    /// Burn a modeled CCTP asset, fetch its attestation, and submit a mint.
     ///
-    /// This validates the configured route for `asset`, resolves the source
-    /// token address, then runs the same burn, attestation, and mint flow as
-    /// [`Self::transfer`].
+    /// This validates the asset and route, resolves the source token address,
+    /// then calls [`Self::transfer`]. It returns submission hashes with the
+    /// same limits: no prior-relay check or destination receipt wait.
     ///
     /// Use only for USDC. EURC requires a different spender and service.
     pub async fn transfer_asset(
@@ -3823,6 +3849,88 @@ mod tests {
                 MintResult::Minted(TxHash::repeat_byte(0x01))
             );
             assert_eq!(methods, ["eth_call", "eth_sendTransaction"]);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn submitted_mint_then_timeout_does_not_report_receipt_in_traces() {
+            use tracing::field::{Field, Visit};
+            use tracing_subscriber::{layer::Context, layer::SubscriberExt, Layer, Registry};
+
+            #[derive(Default)]
+            struct EventFields {
+                id: String,
+                evidence: Option<String>,
+            }
+
+            impl Visit for EventFields {
+                fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+
+                fn record_str(&mut self, field: &Field, value: &str) {
+                    match field.name() {
+                        "event" => self.id = value.to_owned(),
+                        "evidence" => self.evidence = Some(value.to_owned()),
+                        _ => (),
+                    }
+                }
+            }
+
+            struct Capture(Arc<Mutex<Vec<EventFields>>>);
+
+            impl<S: tracing::Subscriber> Layer<S> for Capture {
+                fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                    let mut fields = EventFields::default();
+                    event.record(&mut fields);
+                    self.0.lock().unwrap().push(fields);
+                }
+            }
+
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let _subscriber =
+                tracing::subscriber::set_default(Registry::default().with(Capture(events.clone())));
+            let (bridge, methods) = bridge(Scenario::MintSucceeds);
+            let result = bridge
+                .mint_if_needed(
+                    ATTESTED_MESSAGE.to_vec(),
+                    vec![0x22; 65],
+                    Address::repeat_byte(0xaa),
+                )
+                .await
+                .unwrap();
+            assert_eq!(result, MintResult::Minted(TxHash::repeat_byte(0x01)));
+            let wait = bridge
+                .wait_for_receive(
+                    &ATTESTED_MESSAGE,
+                    Some(PollingConfig::try_new(1, 1).unwrap()),
+                )
+                .await;
+            assert!(matches!(wait, Err(CctpError::ReceiveTimeout)));
+            assert_eq!(
+                *methods.lock().unwrap(),
+                ["eth_call", "eth_sendTransaction", "eth_call"]
+            );
+            let events = events.lock().unwrap();
+            let evidence: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    event.evidence.is_some()
+                        || matches!(
+                            event.id.as_str(),
+                            "mint_transaction_sent"
+                                | "mint_if_needed_successful"
+                                | "message_received_confirmed"
+                                | "wait_for_receive_timeout"
+                        )
+                })
+                .map(|event| (event.id.as_str(), event.evidence.as_deref()))
+                .collect();
+            assert_eq!(
+                evidence,
+                [
+                    ("mint_transaction_sent", Some("submission_hash")),
+                    ("mint_if_needed_successful", Some("submission_hash")),
+                    ("wait_for_receive_timeout", None),
+                ]
+            );
         }
 
         #[tokio::test]

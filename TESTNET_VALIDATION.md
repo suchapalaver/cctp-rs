@@ -164,11 +164,13 @@ broadcast. This tests error handling, not power-loss durability.
   source transaction has a three-minute confirmation timeout.
 - Both examples print the burn hash and Iris URL. The bridge uses the attested
   message to check for a prior relay before attempting a mint.
-- `PASSED` means the destination transmitter reported the attested nonce as
-  used. After `mint_if_needed` returns, the examples check immediately and
-  sleep five seconds after each unused reply, up to 60 checks. A separate
-  six-minute deadline covers the entire receipt wait, including stalled
-  RPC reads. It excludes the preceding mint preflight and submission.
+- `Mint submitted` means the RPC returned a transaction hash. Check the
+  transaction receipt to learn whether that transaction executed or reverted.
+- `PASSED` means the configured destination RPC reported the attested nonce
+  as used. It does not identify the sender or prove finality. When the
+  examples wait for receipt, they check immediately, then sleep five seconds
+  after each unused reply, up to 60 checks. A separate six-minute deadline
+  covers receipt reads, not the preceding mint preflight or submission.
 
 If an operation times out, **do not repeat the burn**. Check the printed
 transaction hashes in the corresponding explorers. For a successful burn,

@@ -26,7 +26,7 @@ Circle software, and protocol currency work is tracked publicly in the
   currently implements all 31 domain IDs in Circle's current CCTP
   domain table
 - 📦 **Builder pattern** for intuitive API usage
-- ⚡ **CCTP v2 support** with fast transfers (<30s settlement)
+- ⚡ **CCTP v2 support** with earlier source attestation on Fast Transfer routes
 - 🤝 **Relayer-aware** APIs for permissionless v2 relay handling
 - 🎯 **Programmable hooks** for advanced use cases
 - 🔍 **Comprehensive observability** with OpenTelemetry integration
@@ -780,7 +780,22 @@ The destination must return one ABI word containing `0` (unused) or `1`
 `CctpError::UnexpectedNonceStatus`. If a recheck after a failed submission
 returns an invalid response, `mint_if_needed` preserves the submission error.
 
-#### Option A: Wait for Completion (Recommended)
+A used nonce is an observation from the configured destination RPC. It does
+not identify who relayed the message or establish finalized settlement.
+A mint transaction hash is weaker evidence: the transaction can still be
+pending or revert. A receipt-polling timeout means no positive observation
+was made during that wait; it does not cancel a submission or authorize a retry.
+
+`mint` submits directly without a prior nonce check. `mint_if_needed` checks
+first and, after a possible relay error, requires a positive recheck before
+reporting `AlreadyRelayed`. It does not resend within one call; a later call
+can submit again while the original attempt is pending.
+`CctpError::is_already_relayed()` is a hint to check the nonce, not receipt evidence. `transfer` and `transfer_asset` burn,
+fetch attestation, and call raw `mint`; they return hashes without checking
+receipt. Prefer the step-by-step flow when you need to retain the source burn
+hash even if a later step fails.
+
+#### Option A: Wait to Observe Receipt (Recommended)
 
 These examples assume an existing Fast Transfer burn. For a Standard Transfer,
 use `PollingConfig::default()` when fetching the attestation.
@@ -799,9 +814,8 @@ async fn wait_for_transfer<P: Provider + Clone>(
         PollingConfig::fast_transfer(),
     ).await?;
 
-    // Wait for completion (by relayer or self)
     bridge.wait_for_receive_with_policy(&message, ReceiptPolling::Default).await?;
-    println!("Transfer complete!");
+    println!("Destination RPC reports the attested nonce as used");
     Ok(())
 }
 ```
@@ -813,7 +827,7 @@ If you want to try minting yourself but handle relayer races:
 ```rust
 use alloy_primitives::{Address, TxHash};
 use alloy_provider::Provider;
-use cctp_rs::{CctpError, CctpV2Bridge, MintResult, PollingConfig};
+use cctp_rs::{CctpError, CctpV2Bridge, MintResult, PollingConfig, ReceiptPolling};
 
 async fn self_relay<P: Provider + Clone>(
     bridge: &CctpV2Bridge<P>,
@@ -825,10 +839,14 @@ async fn self_relay<P: Provider + Clone>(
         PollingConfig::fast_transfer(),
     ).await?;
 
-    match bridge.mint_if_needed(message, attestation, from).await? {
-        MintResult::Minted(tx) => println!("We minted: {tx}"),
-        MintResult::AlreadyRelayed => println!("Relayer completed it for us!"),
+    let result = bridge.mint_if_needed(message.clone(), attestation, from).await?;
+    // AlreadyRelayed already required a positive nonce read.
+    if let MintResult::Minted(tx) = result {
+        // Persist this hash before waiting so a timeout does not lose it.
+        println!("Mint submitted: {tx}");
+        bridge.wait_for_receive_with_policy(&message, ReceiptPolling::Default).await?;
     }
+    println!("Destination RPC reports the attested nonce as used");
     Ok(())
 }
 ```
@@ -836,11 +854,23 @@ async fn self_relay<P: Provider + Clone>(
 #### Option C: Check Status Manually
 
 ```rust
-let is_complete = bridge.is_message_received(&message).await?;
-if is_complete {
-    println!("Transfer already completed");
+if bridge.is_message_received(&message).await? {
+    println!("Destination RPC reports the attested nonce as used");
+} else {
+    println!("Destination RPC reports the attested nonce as unused");
 }
 ```
+
+#### Reading v2 mint traces
+
+The structured `event` IDs are unchanged. `mint_transaction_sent`,
+`mint_if_needed_successful`, and `full_transfer_completed` carry
+`evidence = "submission_hash"`: they do not indicate destination execution.
+`mint_skipped_already_relayed`, `mint_raced_by_relayer`, and
+`message_received_confirmed` carry `evidence = "used_nonce"`: the destination
+RPC reported the nonce as used. In particular, `mint_raced_by_relayer` does not
+identify the relayer. The `CctpError::AlreadyRelayed` display text describes a
+possible race; match the error variant, not its wording.
 
 ## Examples
 
@@ -851,7 +881,7 @@ Check out the [`examples/`](examples/) directory for complete working examples:
 - [`v2_integration_validation.rs`](examples/v2_integration_validation.rs) - Comprehensive v2 validation (no network required)
 - [`v2_asset_support.rs`](examples/v2_asset_support.rs) - Asset-aware route and token-address validation (no network required)
 - [`v2_standard_transfer.rs`](examples/v2_standard_transfer.rs) - Standard transfer with finality
-- [`v2_fast_transfer.rs`](examples/v2_fast_transfer.rs) - Fast transfer (<30s settlement)
+- [`v2_fast_transfer.rs`](examples/v2_fast_transfer.rs) - Opt-in testnet validation for Fast Transfer
 - [`testnet_validation.rs`](examples/testnet_validation.rs) - Opt-in funded, chain-configurable testnet transfer harness
 - [`basic_bridge.rs`](examples/basic_bridge.rs) - Inspect a V2 USDC route offline
 - [`multi_chain.rs`](examples/multi_chain.rs) - List validated V2 USDC destinations offline
@@ -980,10 +1010,10 @@ to preflight the same settings. Set the flag to `true` for a single run only
 when ready to submit. Both examples verify the RPC chain IDs and balances.
 With execution enabled, they require successful source receipts for any
 approval and the burn, then fetch the canonical message from Iris.
-After `mint_if_needed`, they use `wait_for_receive` to confirm the destination
-has consumed the attested nonce before reporting success, including when a
-third party relays first. See the [validation guide](TESTNET_VALIDATION.md)
-for confirmation limits and recovery after a timeout.
+After `mint_if_needed`, they poll the destination using the same canonical
+message. They report success only after the configured RPC reports that nonce
+as used, without claiming who relayed it or that it is finalized. See the
+[validation guide](TESTNET_VALIDATION.md) for limits and recovery after a timeout.
 
 Both examples refuse mainnet routes. Set
 `SOURCE_USDC_ADDRESS` or `DESTINATION_USDC_ADDRESS` only when testing a supported

@@ -171,8 +171,8 @@ impl PollingConfig {
     /// - `max_attempts`: 30
     /// - `poll_interval_secs`: 5
     ///
-    /// Fast transfers typically complete in under 30 seconds, so this configuration
-    /// polls more frequently with shorter intervals.
+    /// The shorter interval helps pick up earlier source attestations on
+    /// Fast Transfer routes. It does not estimate destination receipt time.
     pub fn fast_transfer() -> Self {
         Self::try_new(30, 5).expect("fast-transfer polling values are nonzero")
     }
