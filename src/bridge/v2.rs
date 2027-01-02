@@ -1347,13 +1347,11 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         self.wait_for_receive_with_policy(message, policy).await
     }
 
-    /// Wait until a message has been received on the destination chain
+    /// Wait until the destination RPC reports the attested nonce as used.
     ///
-    /// Polls the destination chain until the message is processed, regardless
-    /// of who relayed it (your application or a third-party relayer). Use this
-    /// when you don't need to self-relay and just want to know when the transfer
-    /// is complete. The message must pass the destination and nonce checks
-    /// described in [`Self::mint`] before polling starts.
+    /// This only observes receipt; it does not submit a mint. Use it to watch
+    /// for a relay or observe your own submission. The message must pass the
+    /// destination and nonce checks described in [`Self::mint`] before polling.
     ///
     /// The first read starts immediately. Every unused reply triggers a sleep,
     /// including the last one. A pending read can outlast the entire interval

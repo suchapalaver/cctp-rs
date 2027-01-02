@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
-//! Shared preflight and settlement checks for the two opt-in testnet examples.
+//! Shared preflight and receipt observation for the two opt-in testnet examples.
 
 mod checkpoint;
 pub mod funded_v2;

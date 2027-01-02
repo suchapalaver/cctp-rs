@@ -322,8 +322,7 @@ pub enum CctpError {
 
     /// Receipt polling exhausted its attempt budget without observing the
     /// attested nonce as used. The message may still be received later.
-    /// This error does not establish
-    /// whether a mint was submitted or whether a submitted transaction reverted.
+    /// This does not establish whether a mint was submitted or reverted.
     #[error("Timeout waiting for destination-chain message receipt")]
     ReceiveTimeout,
 
