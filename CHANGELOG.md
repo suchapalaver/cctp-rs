@@ -7,12 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [9.2.0]
+
+### Added
+
+- Use `CctpV2Bridge::get_burn_attestation` or `resume_burn` with a
+  `V2BurnSelector` to recover an existing burn without another source
+  submission. Select by full receipt-log position or a known canonical nonce;
+  an ambiguous receipt selection fails instead of guessing
+  ([#224](https://github.com/suchapalaver/cctp-rs/pull/224)).
+- `CctpV2Bridge::submit_transfer_asset` returns a `V2TransferSubmissionError`
+  with the known burn hash, failed stage, and original cause if attestation
+  lookup or the destination mint step fails. Existing `transfer` and
+  `transfer_asset` results are unchanged. A missing hash does not rule out
+  broadcast, and the new method does not persist progress or retry a send
+  ([#246](https://github.com/suchapalaver/cctp-rs/pull/246)).
+- The opt-in testnet examples can persist receipt evidence and check the
+  exact nonce with only the destination RPC. A local mint journal guards
+  against resending from the same intact checkpoint. None of this local
+  persistence is part of the SDK ([#226](https://github.com/suchapalaver/cctp-rs/pull/226),
+  [#231](https://github.com/suchapalaver/cctp-rs/pull/231)).
+
 ### Changed
 
-- [Circle retired V1 EVM burns](https://developers.circle.com/cctp/migration-from-v1-to-v2).
-  `CctpV1::is_supported()` returns false for every `NamedChain`. Use
-  `CctpV2Bridge` for new transfers. Existing V1 message, attestation and
-  address lookups remain available independently of burn support ([#218](https://github.com/suchapalaver/cctp-rs/issues/218)).
+- [Circle retired new V1 burns](https://developers.circle.com/cctp/migration-from-v1-to-v2)
+  on December 1, 2026, except on Noble, which this SDK does not support.
+  `CctpV1::is_supported()` now returns false for every `NamedChain`. Use
+  `CctpV2Bridge` for new transfers. The SDK retains V1 message, attestation,
+  and address lookups for existing burns. Circle's January 12, 2027 deadline
+  applies to replacing a burn's recipient or caller, not to pending
+  redemptions ([#218](https://github.com/suchapalaver/cctp-rs/issues/218)).
+- V2 tracing keeps its event IDs and now distinguishes a submission hash
+  from a positive nonce observation. Neither is proof of finalized
+  settlement. `CctpError::AlreadyRelayed` display text now describes a
+  possible race, without changing the error variant or behavior
+  ([#243](https://github.com/suchapalaver/cctp-rs/pull/243)).
 
 ### Deprecated
 
