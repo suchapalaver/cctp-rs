@@ -143,8 +143,14 @@ theorem observe_source_event_iff_placeholder (header : MessageHeader) :
 theorem placeholder_event_cannot_submit_mint :
     lifecycleStep .placeholderEventObserved .submitMint = none := rfl
 
-/-- Mint submission is reachable only after the canonical attestation was
-ready and the destination nonce was observed unused. -/
+/-- A pending Iris reply or a shortcut from burn submission cannot make an
+attestation ready. Only completion while awaiting attestation can. -/
+theorem ready_only_after_iris_completion {state event}
+    (h : lifecycleStep state event = some .canonicalAttestationReady) :
+    state = .awaitingAttestation ∧ event = .irisComplete := by
+  cases state <;> cases event <;> simp_all [lifecycleStep]
+
+/-- The final transition of a modeled successful submission. -/
 theorem mint_submitted_only_from_required {state event}
     (h : lifecycleStep state event = some .mintSubmitted) :
     state = .mintRequired ∧ event = .submitMint := by
@@ -168,6 +174,94 @@ theorem terminal_states_do_not_transition {state}
     (h : state.isTerminal = true) (event : LifecycleEvent) :
     lifecycleStep state event = none := by
   cases state <;> cases event <;> simp_all [LifecycleState.isTerminal, lifecycleStep]
+
+/-! ## Authorization over complete traces -/
+
+/-- Execute a single invocation from the submitted burn. An invalid transition
+rejects the whole trace. The events concern one selected burn and destination;
+this abstract executor does not check that identity or validate Iris bytes. -/
+def runLifecycle (events : List LifecycleEvent) : Option LifecycleState :=
+  events.foldlM lifecycleStep .burnSubmitted
+
+private theorem runLifecycle_append (events rest : List LifecycleEvent) :
+    runLifecycle (events ++ rest) =
+      (runLifecycle events).bind (fun state => rest.foldlM lifecycleStep state) := by
+  simp [runLifecycle, List.foldlM_append]
+
+private theorem runLifecycle_snoc (events : List LifecycleEvent) (event : LifecycleEvent) :
+    runLifecycle (events ++ [event]) =
+      (runLifecycle events).bind (fun state => lifecycleStep state event) := by
+  simp [runLifecycle_append]
+
+/-- In a non-initial state, the last event must have reached that state from a
+successful prefix of the same trace. -/
+private theorem runLifecycle_last_step {events state}
+    (h : runLifecycle events = some state) (notInitial : state ≠ .burnSubmitted) :
+    ∃ history prior event, events = history ++ [event] ∧
+      runLifecycle history = some prior ∧ lifecycleStep prior event = some state := by
+  rcases List.eq_nil_or_concat events with rfl | ⟨history, event, eventsEq⟩
+  · exact (notInitial (Option.some.inj h).symm).elim
+  · rw [List.concat_eq_append] at eventsEq
+    rw [eventsEq, runLifecycle_snoc] at h
+    obtain ⟨prior, priorRun, step⟩ := Option.bind_eq_some_iff.mp h
+    exact ⟨history, prior, event, eventsEq, priorRun, step⟩
+
+/-- No reachable ready state lacks an actual completion event in the trace. -/
+theorem ready_trace_ends_in_completion {events}
+    (h : runLifecycle events = some .canonicalAttestationReady) :
+    ∃ history, runLifecycle history = some .awaitingAttestation ∧
+      events = history ++ [.irisComplete] := by
+  obtain ⟨history, prior, event, eventsEq, priorRun, step⟩ :=
+    runLifecycle_last_step h (by decide)
+  obtain ⟨rfl, rfl⟩ := ready_only_after_iris_completion step
+  exact ⟨history, priorRun, eventsEq⟩
+
+/-- Every accepted submission trace reaches the waiting state, then sees an
+Iris completion, an unused nonce observation, and a submission, in that
+order. Pending replies can appear in the earlier history but cannot replace
+completion. -/
+theorem mint_trace_requires_ordered_authorization {events}
+    (h : runLifecycle events = some .mintSubmitted) :
+    ∃ history, runLifecycle history = some .awaitingAttestation ∧
+      events = history ++ [.irisComplete, .destinationUnused, .submitMint] := by
+  obtain ⟨beforeSend, prior, send, eventsEq, beforeSendRun, sendStep⟩ :=
+    runLifecycle_last_step h (by decide)
+  obtain ⟨rfl, rfl⟩ := mint_submitted_only_from_required sendStep
+  obtain ⟨beforeRead, prior, read, beforeSendEq, beforeReadRun, readStep⟩ :=
+    runLifecycle_last_step beforeSendRun (by decide)
+  obtain ⟨rfl, rfl⟩ := mint_required_only_after_destination_unused readStep
+  obtain ⟨history, historyRun, beforeReadEq⟩ := ready_trace_ends_in_completion beforeReadRun
+  exact ⟨history, historyRun, by simp [eventsEq, beforeSendEq, beforeReadEq, List.append_assoc]⟩
+
+/-- Even if a later state were added, accepting `submitMint` itself may not
+bypass the submission outcome. -/
+private theorem submit_event_yields_mint_submitted {state next}
+    (h : lifecycleStep state .submitMint = some next) : next = .mintSubmitted := by
+  cases state <;> simp_all [lifecycleStep]
+
+/-- No accepted trace can contain a submission without also containing the
+completion in its authorization history. -/
+theorem accepted_submit_has_prior_completion {events state}
+    (h : runLifecycle events = some state) (submitted : .submitMint ∈ events) :
+    .irisComplete ∈ events := by
+  obtain ⟨history, rest, rfl⟩ := List.mem_iff_append.mp submitted
+  rw [List.append_cons, runLifecycle_append] at h
+  obtain ⟨afterSend, sendRun, _⟩ := Option.bind_eq_some_iff.mp h
+  rw [runLifecycle_snoc] at sendRun
+  obtain ⟨_, _, sendStep⟩ := Option.bind_eq_some_iff.mp sendRun
+  have sendState := submit_event_yields_mint_submitted sendStep
+  subst afterSend
+  rw [← runLifecycle_snoc] at sendRun
+  obtain ⟨earlier, _, authorized⟩ := mint_trace_requires_ordered_authorization sendRun
+  rw [List.append_cons, authorized]
+  simp
+
+/-- The authorization proof is not vacuous: a pending reply can be followed
+by a completion and a successful submission. -/
+theorem delayed_attestation_can_authorize_mint :
+    runLifecycle [.requestCanonicalAttestation, .irisPending, .irisComplete,
+      .destinationUnused, .submitMint] = some .mintSubmitted := by
+  decide
 
 /-! ## Iris multi-message selection -/
 

@@ -147,9 +147,12 @@ The lifecycle slice uses a staged combination:
 1. An executable Lean finite-state model specifies the valid transitions from
    burn submission through canonical attestation lookup, destination nonce
    inspection, mint submission, and both permissionless-relayer outcomes.
-2. Lean proves the safety properties over that model. This is deliberately not
-   a liveness proof: it does not promise that Iris, RPC, a relayer, or a
-   transaction will eventually respond.
+2. `runLifecycle` evaluates any finite trace from `burnSubmitted`. Lean
+   proves that a mint submission must follow an Iris completion from the
+   waiting state, then an unused-nonce observation, in that order. A trace
+   with no completion cannot submit, however many pending replies it has.
+   A successful trace with a pending reply followed by completion checks
+   that the proof is not vacuous. This is safety, not a liveness promise.
 3. The generator emits the exhaustive 10-state × 12-event matrix and every
    Iris selection input through arrays of length two (273 scenarios). Length
    two covers every pairwise precedence interaction in the production
@@ -164,6 +167,13 @@ The lifecycle slice uses a staged combination:
    production `select_v2_attestation` helper used by `get_attestation`.
    Deterministic HTTP and RPC tests exercise the real `get_attestation`,
    `is_message_received`, and `mint_if_needed` paths.
+
+The trace proof assumes events refer to one selected burn and destination.
+It does not validate Iris bytes, bind payloads to that burn, or cover retries
+or concurrent invocations. A Rust loopback test separately exercises pending
+Iris exhaustion through `resume_burn`: it returns `AttestationTimeout`
+without any destination RPC. This is not exhaustive Rust trace correspondence
+([#186](https://github.com/suchapalaver/cctp-rs/issues/186)).
 
 The Lean event `relayerWonRace` assumes a confirmed destination receipt.
 In Rust, a possible race reported by `CctpError::is_already_relayed` triggers

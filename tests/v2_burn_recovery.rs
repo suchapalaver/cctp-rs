@@ -337,6 +337,42 @@ async fn transfer_submission_retains_the_known_burn_hash_and_original_cause(
     assert_submission_cause(case, *cause);
 }
 
+#[tokio::test]
+async fn pending_attestation_exhausts_recovery_without_destination_rpc() {
+    let (source, iris, destination) = tokio::join!(
+        MockServer::start(),
+        MockServer::start(),
+        MockServer::start()
+    );
+    iris_request()
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "sourceTxHash": TX,
+            "messages": [{"status": "pending_confirmations", "message": "0x",
+                "attestation": "PENDING", "eventNonce": NONCE}]
+        })))
+        .expect(1)
+        .mount(&iris)
+        .await;
+    let result = bridge(
+        &source.uri(),
+        &destination.uri(),
+        Some(&iris.uri()),
+        NamedChain::Linea,
+    )
+    .resume_burn(
+        TX,
+        V2BurnSelector::Nonce(NONCE),
+        PollingConfig::try_new(1, 1).unwrap(),
+        FROM,
+    )
+    .await;
+
+    assert!(matches!(result, Err(CctpError::AttestationTimeout)));
+    assert_eq!(iris.received_requests().await.unwrap().len(), 1);
+    assert!(requests(&source).await.is_empty());
+    assert!(requests(&destination).await.is_empty());
+}
+
 #[derive(Clone, Copy)]
 enum Scenario {
     SubmittedThenSettled,
