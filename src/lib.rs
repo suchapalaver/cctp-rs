@@ -18,7 +18,7 @@
 //! |-----------------------------------------------------|-------------------------------------|
 //! | Bridge USDC                                        | [`CctpV2Bridge`]                    |
 //! | Inspect an existing V1 burn                         | [`Cctp`]                            |
-//! | Self-relay safely against permissionless relayers   | [`CctpV2Bridge::mint_if_needed`]    |
+//! | Check for an existing relay before self-submitting  | [`CctpV2Bridge::mint_if_needed`]    |
 //! | Wait for any relayer (cheapest happy path)          | [`CctpV2Bridge::wait_for_receive_with_policy`] |
 //! | Inspect a v2 message as serializable JSON           | [`ParsedV2MessageSummary`]          |
 //! | Look up chain config without a provider             | [`CctpV1`] / [`CctpV2`] traits      |

@@ -220,7 +220,8 @@ pub enum CctpError {
         reason: String,
     },
 
-    #[error("Message already relayed (transfer successful via third party): {original}")]
+    /// A possible relay race. This error does not establish destination receipt.
+    #[error("Possible relay race; destination receipt not verified: {original}")]
     AlreadyRelayed { original: String },
 
     #[error("Not implemented: {0}")]
@@ -319,10 +320,10 @@ pub enum CctpError {
     #[error("Timeout waiting for attestation")]
     AttestationTimeout,
 
-    /// Polling for destination-chain receipt confirmation exhausted its
-    /// attempt budget. The attestation may already be complete; what
-    /// timed out is observing the message as received on the
-    /// destination chain.
+    /// Receipt polling exhausted its attempt budget without observing the
+    /// attested nonce as used. The message may still be received later.
+    /// This error does not establish
+    /// whether a mint was submitted or whether a submitted transaction reverted.
     #[error("Timeout waiting for destination-chain message receipt")]
     ReceiveTimeout,
 
@@ -348,10 +349,12 @@ impl CctpError {
     /// Matches [`AlreadyRelayed`](Self::AlreadyRelayed) directly. For RPC and
     /// contract transport errors, this heuristic checks RPC messages, error
     /// data and local error text. A match can refer to a sender's account
-    /// nonce and cannot establish that the destination received the message.
+    /// nonce. Neither a heuristic match nor the explicit error variant is
+    /// evidence that the destination received the message.
     ///
-    /// Prefer [`crate::CctpV2Bridge::mint_if_needed`], which verifies receipt
-    /// for the attested nonce before reporting [`crate::MintResult::AlreadyRelayed`].
+    /// Prefer [`crate::CctpV2Bridge::mint_if_needed`], which requires a
+    /// positive read for the attested nonce before returning
+    /// [`crate::MintResult::AlreadyRelayed`].
     pub fn is_already_relayed(&self) -> bool {
         match self {
             // Explicit AlreadyRelayed variant

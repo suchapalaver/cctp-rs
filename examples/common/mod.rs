@@ -402,7 +402,7 @@ async fn relay_and_confirm<P: Provider + Clone>(
             "Mint submitted: {tx} ({})",
             tx_url(*bridge.destination_chain(), tx)
         ),
-        MintResult::AlreadyRelayed => println!("Message already relayed"),
+        MintResult::AlreadyRelayed => println!("Destination reports the exact nonce as used"),
     }
     confirm_destination(bridge, &message).await
 }
@@ -412,7 +412,7 @@ async fn confirm_destination<P: Provider + Clone>(
     message: &[u8],
 ) -> Result<(), FundedV2Error> {
     // A submission hash alone does not establish that the message was received.
-    println!("Waiting for the destination to confirm receipt");
+    println!("Waiting for the destination to report the exact nonce as used");
     let wait = bridge.wait_for_receive_with_policy(message, ReceiptPolling::Default);
     tokio::time::timeout(RECEIPT_TIMEOUT, wait)
         .await

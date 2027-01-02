@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: 2025 Semiotic AI, Inc.
+// SPDX-FileCopyrightText: 2027 Joseph Livesey <jlivesey@gmail.com>
 //
 // SPDX-License-Identifier: Apache-2.0
 //! CCTP v2 Standard Transfer Example
@@ -148,11 +149,11 @@ async fn main() -> Result<(), CctpError> {
     println!("      ).await?;");
     println!("      ```\n");
 
-    // Step 7: Full transfer example
-    println!("7️⃣ Complete Transfer Example:");
-    println!("   Full end-to-end transfer in one call:\n");
+    // Step 7: Transfer submission example
+    println!("7️⃣ Transfer Submission Example:");
+    println!("   Burn, fetch attestation, and submit a mint in one call:\n");
     println!("   ```rust");
-    println!("   // This handles burn → attestation → mint automatically");
+    println!("   // The mint hash is returned before destination execution is observed.");
     println!("   let (burn_tx, mint_tx) = bridge.transfer(");
     println!("       U256::from(1_000_000),  // 1 USDC");
     println!("       from_address,");
@@ -184,7 +185,7 @@ async fn main() -> Result<(), CctpError> {
     println!("   📌 Error handling:");
     println!("      - Check burn transaction confirmation");
     println!("      - Handle attestation timeout gracefully");
-    println!("      - Verify mint transaction success\n");
+    println!("      - Check the mint transaction receipt and observe the canonical nonce\n");
 
     // Step 10: Testing recommendations
     println!("🔟 Testing on Sepolia:");
