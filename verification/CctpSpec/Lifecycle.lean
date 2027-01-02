@@ -195,16 +195,25 @@ private theorem runLifecycle_snoc (events : List LifecycleEvent) (event : Lifecy
 
 /-- In a non-initial state, the last event must have reached that state from a
 successful prefix of the same trace. -/
-private theorem runLifecycle_last_step {events state}
-    (h : runLifecycle events = some state) (notInitial : state ≠ .burnSubmitted) :
+theorem invocation_last_step {α : Type} {step : LifecycleState → α → Option LifecycleState}
+    {events state} (h : events.foldlM step .burnSubmitted = some state)
+    (notInitial : state ≠ .burnSubmitted) :
     ∃ history prior event, events = history ++ [event] ∧
-      runLifecycle history = some prior ∧ lifecycleStep prior event = some state := by
+      history.foldlM step .burnSubmitted = some prior ∧ step prior event = some state := by
   rcases List.eq_nil_or_concat events with rfl | ⟨history, event, eventsEq⟩
   · exact (notInitial (Option.some.inj h).symm).elim
   · rw [List.concat_eq_append] at eventsEq
-    rw [eventsEq, runLifecycle_snoc] at h
-    obtain ⟨prior, priorRun, step⟩ := Option.bind_eq_some_iff.mp h
-    exact ⟨history, prior, event, eventsEq, priorRun, step⟩
+    rw [eventsEq] at h
+    have takeLast : (history.foldlM step .burnSubmitted).bind (fun prior => step prior event) =
+        some state := by simpa [List.foldlM_append] using h
+    obtain ⟨prior, priorRun, last⟩ := Option.bind_eq_some_iff.mp takeLast
+    exact ⟨history, prior, event, eventsEq, priorRun, last⟩
+
+private theorem runLifecycle_last_step {events state}
+    (h : runLifecycle events = some state) (notInitial : state ≠ .burnSubmitted) :
+    ∃ history prior event, events = history ++ [event] ∧
+      runLifecycle history = some prior ∧ lifecycleStep prior event = some state :=
+  invocation_last_step h notInitial
 
 /-- No reachable ready state lacks an actual completion event in the trace. -/
 theorem ready_trace_ends_in_completion {events}

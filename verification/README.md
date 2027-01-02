@@ -28,6 +28,7 @@ resource graph, expert-panel memo format, and current claim ledger — see
 | `TransferMode` dispatch: fast variants ⇔ threshold 1000; uncapped standard variants send zero `maxFee`; explicit fee caps and hooks are preserved; only typed forwarding variants select Circle forwarding | `CctpSpec/TransferMode.lean` | `src/bridge/transfer_mode.rs` |
 | Bridge route validity: both chains are supported, source ≠ destination, environments match, and every valid endpoint maps to a modeled `DomainId`; executable Fast/Forwarding and USDC/EURC support tables feed the independent authority check | `CctpSpec/Route.lean` | `src/chain/v2.rs`, `src/primitives.rs` (`CctpV2Route`, `CctpTransferAsset`) |
 | V2 attestation/mint lifecycle safety: placeholder events cannot authorize mint; normalized Iris entries have exactly one modeled operational class; usable canonical attestations outrank every sibling and valid pending siblings outrank malformed/failed entries; mint requires an unused destination nonce; relayer races converge to `AlreadyRelayed` | `CctpSpec/Lifecycle.lean` | `src/protocol/attestation.rs`, `src/bridge/v2.rs` (`get_attestation`, `is_message_received`, `mint_if_needed`) |
+| A checked trace binds the decoded selected row, nonce observation and mint payload to one source/destination route | `CctpSpec/MintIdentity.lean` | Related production boundaries: exact-row validation in `src/bridge/v2/recovery.rs`, nonce read and mint in `src/bridge/v2.rs`; not full trace correspondence |
 | Big-endian field codec round-trips; `bytes32` EVM-address words are canonical (12 zero leading bytes) | `CctpSpec/Bytes.lean` | `src/protocol/message.rs` (`decode_address_word`, field codecs) |
 | Canonical v2 message structure: header (148 B), burn body (≥ 228 B), domain-aware body-word validation; transfer kind comes only from requested header finality and is independent of body `maxFee` | `CctpSpec/Message.lean` | `src/protocol/message.rs` (`MessageHeader`, `BurnMessageV2`, `ParsedV2Message`) |
 
@@ -54,6 +55,7 @@ verification/
 │   ├── Domain.lean         # DomainId model + conversion theorems
 │   ├── Route.lean          # bridge chain table + route-validity theorems
 │   ├── Lifecycle.lean      # attestation/mint state machine + safety theorems
+│   ├── MintIdentity.lean   # checked payload, chain and nonce observations
 │   ├── Finality.lean       # FinalityThreshold model + conversion theorems
 │   ├── TransferMode.lean   # TransferMode dispatch model + theorems
 │   ├── Message.lean        # header/body/message codec + round-trip/canonicality
@@ -168,12 +170,24 @@ The lifecycle slice uses a staged combination:
    Deterministic HTTP and RPC tests exercise the real `get_attestation`,
    `is_message_received`, and `mint_if_needed` paths.
 
-The trace proof assumes events refer to one selected burn and destination.
-It does not validate Iris bytes, bind payloads to that burn, or cover retries
-or concurrent invocations. A Rust loopback test separately exercises pending
-Iris exhaustion through `resume_burn`: it returns `AttestationTimeout`
-without any destination RPC. This is not exhaustive Rust trace correspondence
-([#186](https://github.com/suchapalaver/cctp-rs/issues/186)).
+The abstract trace proof assumes events refer to one selected burn and
+configured destination. `MintIdentity.lean` adds checks for the normal
+submission path with a known nonce. It takes a single already-selected Iris
+row. Selector readiness alone is insufficient: the full message must decode,
+match the source and destination domains and exact nonzero nonce, and carry
+the same payload that will be submitted. The unused read must match the
+same nonce and destination **chain**, not just a domain shared by mainnet and
+testnet. The example traces include a valid submission and reject malformed
+nonempty bytes, a zero nonce, a different nonce or environment, and an
+attestation taken from another row.
+
+This does not prove that Iris chose the correct row for the source transaction,
+that an attestation is authentic, that the configured RPC serves the stated
+chain, or that retries or concurrent invocations are safe. The checked path
+also does not model relay-error rechecks yet ([#184](https://github.com/suchapalaver/cctp-rs/issues/184)).
+A separate Rust loopback test exercises pending Iris exhaustion through
+`resume_burn`: it returns `AttestationTimeout` without any destination RPC.
+Exhaustive Rust trace correspondence remains [#186](https://github.com/suchapalaver/cctp-rs/issues/186).
 
 The Lean event `relayerWonRace` assumes a confirmed destination receipt.
 In Rust, a possible race reported by `CctpError::is_already_relayed` triggers

@@ -289,6 +289,54 @@ def routePairs : List (Chain × Chain) :=
   Chain.all.flatMap fun source =>
     Chain.all.map fun destination => (source, destination)
 
+/-! ## Checked mint trace examples -/
+
+section
+
+-- Kernel reduction of a full fixed-width message takes more than the default depth.
+set_option maxRecDepth 4096
+
+private def mintScope : MintScope :=
+  ⟨.ethereumMainnet, .lineaMainnet, fastWithHookMessage.header.nonce,
+    ⟨fastWithHookMessage.encode, [0x22]⟩⟩
+
+private def observedMint (scope : MintScope) (readOn : Chain) (nonce : List UInt8)
+    (submitted : MintPayload) : List MintObservation :=
+  [.requestAttestation, .iris ⟨.complete, scope.payload⟩, .nonceRead readOn nonce false,
+   .submit scope.destination submitted]
+
+private theorem matching_mint_is_reachable :
+    mintScope.run (observedMint mintScope .lineaMainnet mintScope.nonce mintScope.payload) =
+      some .mintSubmitted := by decide +kernel
+
+private theorem another_nonce_cannot_authorize_the_mint :
+    mintScope.run (observedMint mintScope .lineaMainnet (repeatByte 0x33 32) mintScope.payload) =
+      none := by decide +kernel
+
+-- Linea mainnet and Sepolia have the same domain ID; the read must still be rejected.
+private theorem another_environment_cannot_authorize_the_mint :
+    mintScope.run (observedMint mintScope .lineaSepolia mintScope.nonce mintScope.payload) =
+      none := by decide +kernel
+
+private theorem a_sibling_attestation_cannot_be_substituted :
+    mintScope.run (observedMint mintScope .lineaMainnet mintScope.nonce
+      { mintScope.payload with attestation := [0x33] }) = none := by decide +kernel
+
+-- This row passes the selector's presence check and matches the expected bytes,
+-- but is not a decodable message. Neither fact is sufficient for authorization.
+private theorem nonempty_malformed_bytes_cannot_authorize_the_mint :
+    let scope := { mintScope with payload := ⟨[1], [0x22]⟩ }
+    selectAttestation [(SelectedIrisRow.mk .complete scope.payload).presence] = .ready ∧
+      scope.run (observedMint scope .lineaMainnet scope.nonce scope.payload) = none := by decide
+
+private theorem a_decodable_placeholder_cannot_authorize_the_mint :
+    let scope : MintScope := ⟨.arbitrumMainnet, .unichainMainnet, zeroWord,
+      ⟨minimalMessage.encode, [0x22]⟩⟩
+    scope.run (observedMint scope .unichainMainnet scope.nonce scope.payload) = none := by
+  decide +kernel
+
+end
+
 /-! ## Bridge lifecycle vectors -/
 
 /-- Exhaustive state/event matrix, including invalid transitions. -/
