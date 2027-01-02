@@ -5,12 +5,14 @@
 use alloy_chains::NamedChain;
 use alloy_json_rpc::RpcError;
 use alloy_network::Ethereum;
-use alloy_primitives::{hex, keccak256, Address, Bloom, Bytes, TxHash, B256};
+use alloy_primitives::{hex, keccak256, Address, Bloom, Bytes, TxHash, B256, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_sol_types::{sol, SolCall, SolValue};
 use cctp_rs::{
-    CctpError, CctpV2Bridge, MintResult, ParsedV2Message, PollingConfig, V2BurnSelector,
+    AttestationFailureKind, CctpError, CctpTransferAsset, CctpV2Bridge, MintResult,
+    ParsedV2Message, PollingConfig, V2BurnSelector, V2TransferSubmissionError,
     CCTP_V2_MESSAGE_TRANSMITTER_MAINNET as TRANSMITTER,
+    CCTP_V2_TOKEN_MESSENGER_MAINNET as MESSENGER, ETHEREUM_USDC_ADDRESS,
 };
 use rstest::rstest;
 use serde_json::{json, Value};
@@ -22,6 +24,8 @@ include!("fixtures/attested_v2.rs");
 sol! {
     function usedNonces(bytes32 nonce) returns (uint256);
     function receiveMessage(bytes message, bytes attestation) returns (bool);
+    function depositForBurn(uint256 amount, uint32 destinationDomain, bytes32 mintRecipient,
+        address burnToken, bytes32 destinationCaller, uint256 maxFee, uint32 minFinalityThreshold);
 }
 
 const TX: TxHash = TxHash::repeat_byte(0x12);
@@ -46,7 +50,7 @@ fn bridge(
         .destination_chain(chain)
         .source_provider(connect(source))
         .destination_provider(connect(dest))
-        .recipient(Address::ZERO);
+        .recipient(FROM);
     if let Some(iris) = iris {
         builder.api_url_override(iris.parse().unwrap()).build()
     } else {
@@ -130,6 +134,207 @@ fn assert_receipt_read(req: &Value) {
         req["params"][0]["input"],
         hex::encode_prefixed(usedNoncesCall { nonce: NONCE }.abi_encode())
     );
+}
+
+#[derive(Clone, Copy)]
+enum SubmissionCase {
+    SourceReplyFailed,
+    AttestationFailed,
+    DestinationSendFailed,
+    Success,
+}
+
+const AMOUNT: U256 = U256::from_limbs([1_000_000, 0, 0, 0]);
+const SOURCE_SEND_ERROR: i64 = -32001;
+const MINT_SEND_ERROR: i64 = -32002;
+
+fn submission_message() -> [u8; 376] {
+    let mut message = ATTESTED_MESSAGE;
+    message[152..184].copy_from_slice(ETHEREUM_USDC_ADDRESS.into_word().as_slice());
+    message[184..216].copy_from_slice(FROM.into_word().as_slice());
+    message[248..280].copy_from_slice(FROM.into_word().as_slice());
+    message
+}
+
+async fn submission_servers(case: SubmissionCase) -> (MockServer, MockServer, MockServer) {
+    let (source, iris, destination) = tokio::join!(
+        MockServer::start(),
+        MockServer::start(),
+        MockServer::start()
+    );
+    let source_reply = match case {
+        SubmissionCase::SourceReplyFailed => {
+            json!({"error": {"code": SOURCE_SEND_ERROR, "message": "source RPC refused the request"}})
+        }
+        _ => json!({"result": TX}),
+    };
+    rpc_response(&source, "eth_sendTransaction", source_reply, 1).await;
+
+    let iris_messages = match case {
+        SubmissionCase::SourceReplyFailed => None,
+        SubmissionCase::AttestationFailed => Some(json!([{"status": "failed"}])),
+        _ => Some(json!([burn(&submission_message(), &ATT)])),
+    };
+    if let Some(messages) = iris_messages {
+        iris_request()
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"messages": messages})))
+            .expect(1)
+            .mount(&iris)
+            .await;
+    }
+
+    let destination_reply = match case {
+        SubmissionCase::DestinationSendFailed => Some(json!({"error": {
+            "code": MINT_SEND_ERROR, "message": "destination RPC refused the request"
+        }})),
+        SubmissionCase::Success => Some(json!({"result": MINT_TX})),
+        _ => None,
+    };
+    if let Some(reply) = destination_reply {
+        rpc_response(&destination, "eth_sendTransaction", reply, 1).await;
+    }
+    (source, iris, destination)
+}
+
+async fn assert_submission_requests(
+    case: SubmissionCase,
+    source: &MockServer,
+    iris: &MockServer,
+    destination: &MockServer,
+) {
+    let burns = requests(source).await;
+    assert_eq!(burns.len(), 1);
+    assert_eq!(burns[0]["method"], "eth_sendTransaction");
+    let burn = &burns[0]["params"][0];
+    assert_eq!(burn["to"], json!(MESSENGER));
+    assert_eq!(burn["from"], json!(FROM));
+    assert_eq!(
+        burn["input"],
+        hex::encode_prefixed(
+            depositForBurnCall {
+                amount: AMOUNT,
+                destinationDomain: 11,
+                mintRecipient: FROM.into_word(),
+                burnToken: ETHEREUM_USDC_ADDRESS,
+                destinationCaller: B256::ZERO,
+                maxFee: U256::ZERO,
+                minFinalityThreshold: 2000,
+            }
+            .abi_encode()
+        )
+    );
+
+    assert_eq!(
+        iris.received_requests().await.unwrap().len(),
+        usize::from(!matches!(case, SubmissionCase::SourceReplyFailed))
+    );
+    let destination_calls = requests(destination).await;
+    if matches!(
+        case,
+        SubmissionCase::DestinationSendFailed | SubmissionCase::Success
+    ) {
+        assert_eq!(destination_calls.len(), 1);
+        assert_eq!(destination_calls[0]["method"], "eth_sendTransaction");
+        let mint = &destination_calls[0]["params"][0];
+        assert_eq!(mint["to"], json!(TRANSMITTER));
+        assert_eq!(mint["from"], json!(FROM));
+        assert_eq!(
+            mint["input"],
+            hex::encode_prefixed(
+                receiveMessageCall {
+                    message: Bytes::copy_from_slice(&submission_message()),
+                    attestation: Bytes::copy_from_slice(&ATT),
+                }
+                .abi_encode()
+            )
+        );
+    } else {
+        assert!(destination_calls.is_empty());
+    }
+}
+
+fn assert_submission_cause(case: SubmissionCase, cause: CctpError) {
+    match case {
+        SubmissionCase::SourceReplyFailed => assert!(matches!(
+            cause, CctpError::Rpc(RpcError::ErrorResp(payload)) if payload.code == SOURCE_SEND_ERROR
+        )),
+        SubmissionCase::AttestationFailed => assert!(matches!(
+            cause,
+            CctpError::AttestationFailed(AttestationFailureKind::ApiReportedFailed)
+        )),
+        SubmissionCase::DestinationSendFailed => assert!(matches!(
+            cause, CctpError::Rpc(RpcError::ErrorResp(payload)) if payload.code == MINT_SEND_ERROR
+        )),
+        SubmissionCase::Success => panic!("expected success, got {cause:?}"),
+    }
+}
+
+#[rstest]
+#[case::source_failure(SubmissionCase::SourceReplyFailed)]
+#[case::iris_failure(SubmissionCase::AttestationFailed)]
+#[case::destination_failure(SubmissionCase::DestinationSendFailed)]
+#[case::success(SubmissionCase::Success)]
+#[tokio::test]
+async fn legacy_transfer_asset_keeps_its_original_result(#[case] case: SubmissionCase) {
+    let (source, iris, destination) = submission_servers(case).await;
+    let result = bridge(
+        &source.uri(),
+        &destination.uri(),
+        Some(&iris.uri()),
+        NamedChain::Linea,
+    )
+    .transfer_asset(CctpTransferAsset::Usdc, AMOUNT, FROM)
+    .await;
+    assert_submission_requests(case, &source, &iris, &destination).await;
+    if matches!(case, SubmissionCase::Success) {
+        assert_eq!(result.unwrap(), (TX, MINT_TX));
+    } else {
+        assert_submission_cause(case, result.unwrap_err());
+    }
+}
+
+#[rstest]
+#[case::source_failure(SubmissionCase::SourceReplyFailed)]
+#[case::iris_failure(SubmissionCase::AttestationFailed)]
+#[case::destination_failure(SubmissionCase::DestinationSendFailed)]
+#[case::success(SubmissionCase::Success)]
+#[tokio::test]
+async fn transfer_submission_retains_the_known_burn_hash_and_original_cause(
+    #[case] case: SubmissionCase,
+) {
+    let (source, iris, destination) = submission_servers(case).await;
+    let result = bridge(
+        &source.uri(),
+        &destination.uri(),
+        Some(&iris.uri()),
+        NamedChain::Linea,
+    )
+    .submit_transfer_asset(CctpTransferAsset::Usdc, AMOUNT, FROM)
+    .await;
+    assert_submission_requests(case, &source, &iris, &destination).await;
+    if matches!(case, SubmissionCase::Success) {
+        assert_eq!(result.unwrap(), (TX, MINT_TX));
+        return;
+    }
+
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.burn_tx_hash(),
+        (!matches!(case, SubmissionCase::SourceReplyFailed)).then_some(TX)
+    );
+    let cause = match (case, error) {
+        (SubmissionCase::SourceReplyFailed, V2TransferSubmissionError::NoBurnHash { source })
+        | (
+            SubmissionCase::AttestationFailed,
+            V2TransferSubmissionError::Attestation { source, .. },
+        )
+        | (
+            SubmissionCase::DestinationSendFailed,
+            V2TransferSubmissionError::MintSubmission { source, .. },
+        ) => source,
+        (_, error) => panic!("unexpected submission stage: {error:?}"),
+    };
+    assert_submission_cause(case, cause);
 }
 
 #[derive(Clone, Copy)]

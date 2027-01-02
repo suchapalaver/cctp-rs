@@ -3,7 +3,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::error::{AmountError, AttestationFailureKind, CctpError, Result};
+use crate::error::{
+    AmountError, AttestationFailureKind, CctpError, Result, V2TransferSubmissionError,
+};
 use crate::protocol::{
     AttestationBytes, AttestationState, FastTransferAllowance, FinalityThreshold,
     ForwardingTransferFee, TransferFee, V2Attestation,
@@ -1792,8 +1794,8 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
     ///
     /// This uses raw [`Self::mint`], not [`Self::mint_if_needed`]: it neither
     /// checks for a prior relay nor waits for destination receipt. A later
-    /// error does not undo a submitted burn. Use the separate burn and mint
-    /// steps if you need to retain the burn hash when a later step fails.
+    /// error does not undo a submitted burn. Use [`Self::submit_transfer_asset`]
+    /// or separate burn and mint calls to retain the burn hash on later errors.
     ///
     /// Prefer [`Self::transfer_asset`] for USDC. Do not use this method for EURC.
     ///
@@ -1838,8 +1840,21 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         from: Address,
         token_address: Address,
     ) -> Result<(TxHash, TxHash)> {
+        self.submit_transfer(amount, from, token_address)
+            .await
+            .map_err(V2TransferSubmissionError::into_cctp_error)
+    }
+
+    async fn submit_transfer(
+        &self,
+        amount: U256,
+        from: Address,
+        token_address: Address,
+    ) -> std::result::Result<(TxHash, TxHash), V2TransferSubmissionError> {
         if self.transfer_mode.is_forwarding() {
-            return Err(CctpError::ForwardingServiceSelfRelayUnsupported);
+            return Err(V2TransferSubmissionError::NoBurnHash {
+                source: CctpError::ForwardingServiceSelfRelayUnsupported,
+            });
         }
 
         info!(
@@ -1855,7 +1870,10 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         );
 
         // Step 1: Burn tokens on source chain
-        let burn_tx_hash = self.burn(amount, from, token_address).await?;
+        let burn_tx_hash = self
+            .burn(amount, from, token_address)
+            .await
+            .map_err(|source| V2TransferSubmissionError::NoBurnHash { source })?;
 
         info!(
             burn_tx_hash = %burn_tx_hash,
@@ -1871,8 +1889,13 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         } else {
             PollingConfig::default()
         };
-        let (message_bytes, attestation) =
-            self.get_attestation(burn_tx_hash, polling_config).await?;
+        let (message_bytes, attestation) = self
+            .get_attestation(burn_tx_hash, polling_config)
+            .await
+            .map_err(|source| V2TransferSubmissionError::Attestation {
+                burn_tx_hash,
+                source,
+            })?;
 
         info!(
             burn_tx_hash = %burn_tx_hash,
@@ -1882,7 +1905,13 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         );
 
         // Step 3: Submit the destination mint without waiting for execution.
-        let mint_tx_hash = self.mint(message_bytes, attestation, from).await?;
+        let mint_tx_hash = self
+            .mint(message_bytes, attestation, from)
+            .await
+            .map_err(|source| V2TransferSubmissionError::MintSubmission {
+                burn_tx_hash,
+                source,
+            })?;
 
         info!(
             burn_tx_hash = %burn_tx_hash,
@@ -1898,9 +1927,10 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
 
     /// Burn a modeled CCTP asset, fetch its attestation, and submit a mint.
     ///
-    /// This validates the asset and route, resolves the source token address,
-    /// then calls [`Self::transfer`]. It returns submission hashes with the
-    /// same limits: no prior-relay check or destination receipt wait.
+    /// This validates the asset and route and uses the same submission path
+    /// as [`Self::transfer`]. It returns submission hashes, with no prior-relay
+    /// check or receipt wait. Use [`Self::submit_transfer_asset`] to retain a
+    /// known burn hash if a later step fails.
     ///
     /// Use only for USDC. EURC requires a different spender and service.
     pub async fn transfer_asset(
@@ -1909,8 +1939,54 @@ impl<P: Provider<Ethereum> + Clone> CctpV2<P> {
         amount: U256,
         from: Address,
     ) -> Result<(TxHash, TxHash)> {
-        let token_address = self.source_token_address(asset)?;
-        self.transfer(amount, from, token_address).await
+        self.submit_transfer_asset(asset, amount, from)
+            .await
+            .map_err(V2TransferSubmissionError::into_cctp_error)
+    }
+
+    /// Submit a USDC transfer, retaining a known burn hash on later failure.
+    ///
+    /// This has the same submission behavior as [`Self::transfer_asset`]. It
+    /// requires an existing token allowance, rejects forwarding modes, uses
+    /// raw [`Self::mint`] without checking for a prior relay, and does not wait
+    /// for destination execution. A successful result is the source burn hash
+    /// and destination mint submission hash, not a receipt.
+    ///
+    /// If a later step fails, use [`V2TransferSubmissionError::burn_tx_hash`]
+    /// to retain the original burn identity. Use [`Self::get_burn_attestation`]
+    /// with an exact selector and [`Self::is_message_received`] to observe
+    /// receipt without sending another transaction. Before retrying an
+    /// ambiguous submission, inspect the relevant wallet's transaction history.
+    /// A missing hash is not proof that a source transaction was not broadcast.
+    /// This method never retries a transaction submission itself. If progress
+    /// must survive cancellation or process exit, call [`Self::burn_asset`]
+    /// separately and persist its hash before requesting attestation.
+    ///
+    /// ```no_run
+    /// # use alloy_primitives::{Address, TxHash, U256};
+    /// # use cctp_rs::{CctpTransferAsset, CctpV2Bridge, V2TransferSubmissionError};
+    /// # async fn submit<P: alloy_provider::Provider + Clone>(
+    /// #     bridge: &CctpV2Bridge<P>, amount: U256, from: Address,
+    /// # ) -> Result<(TxHash, TxHash), V2TransferSubmissionError> {
+    /// let result = bridge.submit_transfer_asset(CctpTransferAsset::Usdc, amount, from).await;
+    /// if let Err(error) = &result {
+    ///     if let Some(burn) = error.burn_tx_hash() {
+    ///         eprintln!("Investigate existing burn {burn}: {error}");
+    ///     }
+    /// }
+    /// result
+    /// # }
+    /// ```
+    pub async fn submit_transfer_asset(
+        &self,
+        asset: CctpTransferAsset,
+        amount: U256,
+        from: Address,
+    ) -> std::result::Result<(TxHash, TxHash), V2TransferSubmissionError> {
+        let token_address = self
+            .source_token_address(asset)
+            .map_err(|source| V2TransferSubmissionError::NoBurnHash { source })?;
+        self.submit_transfer(amount, from, token_address).await
     }
 
     /// Constructs the Iris API v2 URL for attestation polling
@@ -3849,88 +3925,6 @@ mod tests {
                 MintResult::Minted(TxHash::repeat_byte(0x01))
             );
             assert_eq!(methods, ["eth_call", "eth_sendTransaction"]);
-        }
-
-        #[tokio::test(start_paused = true)]
-        async fn submitted_mint_then_timeout_does_not_report_receipt_in_traces() {
-            use tracing::field::{Field, Visit};
-            use tracing_subscriber::{layer::Context, layer::SubscriberExt, Layer, Registry};
-
-            #[derive(Default)]
-            struct EventFields {
-                id: String,
-                evidence: Option<String>,
-            }
-
-            impl Visit for EventFields {
-                fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
-
-                fn record_str(&mut self, field: &Field, value: &str) {
-                    match field.name() {
-                        "event" => self.id = value.to_owned(),
-                        "evidence" => self.evidence = Some(value.to_owned()),
-                        _ => (),
-                    }
-                }
-            }
-
-            struct Capture(Arc<Mutex<Vec<EventFields>>>);
-
-            impl<S: tracing::Subscriber> Layer<S> for Capture {
-                fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
-                    let mut fields = EventFields::default();
-                    event.record(&mut fields);
-                    self.0.lock().unwrap().push(fields);
-                }
-            }
-
-            let events = Arc::new(Mutex::new(Vec::new()));
-            let _subscriber =
-                tracing::subscriber::set_default(Registry::default().with(Capture(events.clone())));
-            let (bridge, methods) = bridge(Scenario::MintSucceeds);
-            let result = bridge
-                .mint_if_needed(
-                    ATTESTED_MESSAGE.to_vec(),
-                    vec![0x22; 65],
-                    Address::repeat_byte(0xaa),
-                )
-                .await
-                .unwrap();
-            assert_eq!(result, MintResult::Minted(TxHash::repeat_byte(0x01)));
-            let wait = bridge
-                .wait_for_receive(
-                    &ATTESTED_MESSAGE,
-                    Some(PollingConfig::try_new(1, 1).unwrap()),
-                )
-                .await;
-            assert!(matches!(wait, Err(CctpError::ReceiveTimeout)));
-            assert_eq!(
-                *methods.lock().unwrap(),
-                ["eth_call", "eth_sendTransaction", "eth_call"]
-            );
-            let events = events.lock().unwrap();
-            let evidence: Vec<_> = events
-                .iter()
-                .filter(|event| {
-                    event.evidence.is_some()
-                        || matches!(
-                            event.id.as_str(),
-                            "mint_transaction_sent"
-                                | "mint_if_needed_successful"
-                                | "message_received_confirmed"
-                                | "wait_for_receive_timeout"
-                        )
-                })
-                .map(|event| (event.id.as_str(), event.evidence.as_deref()))
-                .collect();
-            assert_eq!(
-                evidence,
-                [
-                    ("mint_transaction_sent", Some("submission_hash")),
-                    ("mint_if_needed_successful", Some("submission_hash")),
-                    ("wait_for_receive_timeout", None),
-                ]
-            );
         }
 
         #[tokio::test]

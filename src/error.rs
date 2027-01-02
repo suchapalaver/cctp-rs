@@ -342,6 +342,61 @@ pub enum CctpError {
     Hex(#[from] alloy_primitives::hex::FromHexError),
 }
 
+/// A v2 transfer submission failed, with the source burn hash when known.
+///
+/// Neither a missing burn hash nor a destination submission error rules out
+/// a broadcast. Do not use this error alone as permission to submit again.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum V2TransferSubmissionError {
+    /// Validation or source submission failed before a burn hash was returned.
+    #[error("transfer submission failed before returning a source burn hash: {source}")]
+    NoBurnHash {
+        /// The original validation or source submission error.
+        #[source]
+        source: CctpError,
+    },
+    /// Attestation lookup failed after the source RPC returned a burn hash.
+    #[error("attestation lookup failed for source burn {burn_tx_hash}: {source}")]
+    Attestation {
+        /// Hash returned by the source RPC; not proof of execution.
+        burn_tx_hash: TxHash,
+        /// The original attestation lookup error.
+        #[source]
+        source: CctpError,
+    },
+    /// The destination mint step failed after the source RPC returned a burn hash.
+    #[error("destination mint step failed for source burn {burn_tx_hash}: {source}")]
+    MintSubmission {
+        /// Hash returned by the source RPC; not proof of execution.
+        burn_tx_hash: TxHash,
+        /// The original message validation or destination submission error.
+        #[source]
+        source: CctpError,
+    },
+}
+
+impl V2TransferSubmissionError {
+    /// Returns the source burn hash if the RPC returned one during this call.
+    #[must_use]
+    pub const fn burn_tx_hash(&self) -> Option<TxHash> {
+        match self {
+            Self::NoBurnHash { .. } => None,
+            Self::Attestation { burn_tx_hash, .. } | Self::MintSubmission { burn_tx_hash, .. } => {
+                Some(*burn_tx_hash)
+            }
+        }
+    }
+
+    pub(crate) fn into_cctp_error(self) -> CctpError {
+        match self {
+            Self::NoBurnHash { source }
+            | Self::Attestation { source, .. }
+            | Self::MintSubmission { source, .. } => source,
+        }
+    }
+}
+
 impl CctpError {
     /// Checks whether this error suggests a possible relay race.
     ///
