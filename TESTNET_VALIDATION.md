@@ -93,8 +93,11 @@ resume from a copy, hard link, or file symlink: sidecar names are derived from
 the supplied path, and another name can miss the original mint journal. A
 positive result means the configured
 destination RPC reported the exact nonce as used, not that the transfer was
-finalized or that a particular wallet minted it. Destination-only verification
-cannot detect a later source-chain reorg.
+finalized or that a particular wallet minted it. If a later `verify` reports
+the nonce as unused, treat receipt as unconfirmed. Keep the checkpoint and
+sidecars and inspect the original burn and any known mint. A changed reply
+is not by itself evidence of a reorg or permission to submit again.
+Destination-only verification cannot detect a later source-chain reorg.
 
 For older checkpoints without a `.receipt` file, record the evidence once
 while the source RPC and Iris are available. This reads the chain without
