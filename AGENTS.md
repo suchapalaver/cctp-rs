@@ -39,6 +39,7 @@ behavior.
 | Inspect EURC metadata | `CctpTransferAsset::Eurc` | Never use the USDC messenger to approve or transfer EURC. See [#219](https://github.com/suchapalaver/cctp-rs/issues/219). |
 | Observe receipt without self-relaying | `CctpV2Bridge::wait_for_receive` | Waits for the destination RPC to report the exact attested nonce as used. |
 | Check for receipt before self-submitting | `CctpV2Bridge::mint_if_needed` | `Minted` is a submission hash; `AlreadyRelayed` is a positive nonce read. |
+| Submit a USDC transfer and keep a known burn hash on later errors | `CctpV2Bridge::submit_transfer_asset` | Returns `V2TransferSubmissionError`; no receipt wait or persistence. |
 | Read the current nonce status once | `CctpV2Bridge::is_message_received` | Does not identify the relayer or establish finality. |
 | Inspect a v2 message as JSON | `ParsedV2MessageSummary::parse` | Returns `ParseMessageError`, not `CctpError`; non-EVM body words stay in `*_bytes` fields. |
 | Drive contracts directly (custom hooks, batch flows) | `TokenMessengerV2Contract` / `MessageTransmitterV2Contract` | Bridge types wrap these. |

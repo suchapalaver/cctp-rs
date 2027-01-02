@@ -189,6 +189,7 @@ pub use contracts::{
 };
 pub use error::{
     AmountError, AttestationFailureKind, CctpError, ConfigError, InvalidDestinationCaller, Result,
+    V2TransferSubmissionError,
 };
 pub use primitives::{
     CctpTransferAsset, CctpV2Route, ForwardingServiceHookData, ForwardingServiceRoute,

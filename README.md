@@ -300,8 +300,17 @@ async fn wait_for_standard_transfer<P: Provider + Clone>(
 
 ### Resume an existing V2 burn
 
-Persist the source transaction hash as soon as it is submitted. On restart,
-rebuild the same route and call `resume_burn` instead of `transfer` or `burn`:
+Use `submit_transfer_asset` instead of `transfer_asset` if an error must carry
+progress: `V2TransferSubmissionError::burn_tx_hash()` preserves the known
+source hash when attestation or the mint step fails. A missing hash does not
+prove that the source RPC did not broadcast. Inspect transaction history
+before retrying an ambiguous send.
+
+If you need to recover after cancellation or process death, call `burn_asset`
+separately and persist its returned hash before polling Iris. The convenience
+method returns progress only when it finishes; it does not write a checkpoint.
+On restart, rebuild the same route. Check the old mint attempt before calling
+`resume_burn`; do not call `transfer` or `burn` again for that burn:
 
 ```rust,ignore
 use cctp_rs::{PollingConfig, V2BurnSelector};
