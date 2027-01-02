@@ -26,6 +26,8 @@ inductive LifecycleState where
   | awaitingAttestation
   | canonicalAttestationReady
   | mintRequired
+  | awaitingRelayRecheck
+  /-- The RPC returned a submission hash, not a transaction receipt. -/
   | mintSubmitted
   | alreadyRelayed
   | attestationExpired
@@ -37,7 +39,7 @@ namespace LifecycleState
 
 def all : List LifecycleState :=
   [.burnSubmitted, .placeholderEventObserved, .awaitingAttestation,
-   .canonicalAttestationReady, .mintRequired, .mintSubmitted,
+   .canonicalAttestationReady, .mintRequired, .awaitingRelayRecheck, .mintSubmitted,
    .alreadyRelayed, .attestationExpired, .unavailable, .failed]
 
 theorem mem_all (state : LifecycleState) : state ∈ all := by
@@ -49,6 +51,7 @@ def jsonName : LifecycleState → String
   | .awaitingAttestation => "awaiting_attestation"
   | .canonicalAttestationReady => "canonical_attestation_ready"
   | .mintRequired => "mint_required"
+  | .awaitingRelayRecheck => "awaiting_relay_recheck"
   | .mintSubmitted => "mint_submitted"
   | .alreadyRelayed => "already_relayed"
   | .attestationExpired => "attestation_expired"
@@ -72,14 +75,16 @@ inductive LifecycleEvent where
   | irisExpired
   | irisUnavailable
   | irisFailed
+  /-- A positive read of the attested nonce, not an inference from an error. -/
   | destinationReceived
   | destinationUnused
+  /-- No usable nonce status: an RPC error, invalid reply, or deadline. -/
+  | destinationReadUnavailable
+  /-- The destination RPC returned a mint submission hash. -/
   | submitMint
-  /-- After a submission error, a second destination read confirmed that
-  the same attested nonce was used. This abstracts over the relayer's identity. -/
-  | relayerWonRace
-  /-- Submission failed without a confirmed receipt, including an unused
-  nonce or a failed destination recheck. -/
+  /-- The submission error suggests a relay race, but proves nothing about receipt. -/
+  | possibleRelayError
+  /-- The submission failed without a candidate race to recheck. -/
   | mintFailed
 deriving DecidableEq, Repr
 
@@ -88,8 +93,8 @@ namespace LifecycleEvent
 def all : List LifecycleEvent :=
   [.observePlaceholderEvent, .requestCanonicalAttestation, .irisPending,
    .irisComplete, .irisExpired, .irisUnavailable, .irisFailed,
-   .destinationReceived, .destinationUnused, .submitMint,
-   .relayerWonRace, .mintFailed]
+   .destinationReceived, .destinationUnused, .destinationReadUnavailable, .submitMint,
+   .possibleRelayError, .mintFailed]
 
 theorem mem_all (event : LifecycleEvent) : event ∈ all := by
   cases event <;> decide
@@ -104,8 +109,9 @@ def jsonName : LifecycleEvent → String
   | .irisFailed => "iris_failed"
   | .destinationReceived => "destination_received"
   | .destinationUnused => "destination_unused"
+  | .destinationReadUnavailable => "destination_read_unavailable"
   | .submitMint => "submit_mint"
-  | .relayerWonRace => "relayer_won_race"
+  | .possibleRelayError => "possible_relay_error"
   | .mintFailed => "mint_failed"
 
 end LifecycleEvent
@@ -124,9 +130,13 @@ def lifecycleStep : LifecycleState → LifecycleEvent → Option LifecycleState
   | .awaitingAttestation, .irisFailed => some .failed
   | .canonicalAttestationReady, .destinationReceived => some .alreadyRelayed
   | .canonicalAttestationReady, .destinationUnused => some .mintRequired
+  | .canonicalAttestationReady, .destinationReadUnavailable => some .unavailable
   | .mintRequired, .submitMint => some .mintSubmitted
-  | .mintRequired, .relayerWonRace => some .alreadyRelayed
+  | .mintRequired, .possibleRelayError => some .awaitingRelayRecheck
   | .mintRequired, .mintFailed => some .failed
+  | .awaitingRelayRecheck, .destinationReceived => some .alreadyRelayed
+  | .awaitingRelayRecheck, .destinationUnused => some .failed
+  | .awaitingRelayRecheck, .destinationReadUnavailable => some .failed
   | _, _ => none
 
 /-- Accepts a source-event message into the diagnostic placeholder state only
@@ -161,11 +171,24 @@ theorem mint_required_only_after_destination_unused {state event}
     state = .canonicalAttestationReady ∧ event = .destinationUnused := by
   cases state <;> cases event <;> simp_all [lifecycleStep]
 
-/-- Both permissionless-relayer races converge to the same successful result. -/
-theorem already_relayed_paths :
-    lifecycleStep .canonicalAttestationReady .destinationReceived =
-      some .alreadyRelayed ∧
-    lifecycleStep .mintRequired .relayerWonRace = some .alreadyRelayed := by
+/-- Only a used-nonce read can report receipt, at preflight or on recheck. -/
+theorem already_relayed_requires_used_read {state event}
+    (h : lifecycleStep state event = some .alreadyRelayed) :
+    event = .destinationReceived ∧
+      (state = .canonicalAttestationReady ∨ state = .awaitingRelayRecheck) := by
+  cases state <;> cases event <;> simp_all [lifecycleStep]
+
+/-- There is no recheck without a candidate error from a mint attempt. -/
+theorem recheck_only_after_possible_relay_error {state event}
+    (h : lifecycleStep state event = some .awaitingRelayRecheck) :
+    state = .mintRequired ∧ event = .possibleRelayError := by
+  cases state <;> cases event <;> simp_all [lifecycleStep]
+
+/-- A negative or unavailable recheck leaves the original mint attempt failed.
+The model does not carry the original RPC error payload. -/
+theorem failed_rechecks_do_not_report_receipt :
+    lifecycleStep .awaitingRelayRecheck .destinationUnused = some .failed ∧
+    lifecycleStep .awaitingRelayRecheck .destinationReadUnavailable = some .failed := by
   decide
 
 /-- Expired, unavailable, failed, already-relayed, and submitted outcomes do
